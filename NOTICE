@@ -1,0 +1,39 @@
+pq shielded btc
+Copyright 2026 Glyphteck Corp and contributors
+
+This project builds on the shielded-bitcoin research published by
+PostCryptum Research (https://github.com/77ph/shielded-bitcoin)
+under the Apache License, Version 2.0.
+Copyright 2026 PostCryptum Research (https://postcryptum.io/).
+
+The optional research build adds a Glyphteck transaction proof patch to
+SHRINCSnet's Bitcoin Core fork with Hashstone. The upstream Bitcoin Core
+code retains its MIT license. See research/COPYING-bitcoin.
+https://github.com/bitcoin-hashstone/bitcoin
+https://github.com/shrincsnet/bitcoin-dev
+
+The research wallet uses AppliedPQC's SHRINCS implementation (CC0-1.0).
+https://github.com/AppliedPQC/shrincs-rs
+The optional vector check downloads public conformance data separately from
+the above project, Anthropic's crypto-notes, the 21 Fruits shrincs-c mirror
+and the Hashstone BIP repository.
+https://github.com/bitcoin-hashstone/bips
+https://github.com/anthropics/crypto-notes
+https://github.com/21Fruits/shrincs-c
+See RESEARCH.md and research/run.py for the authors, revisions and checksums.
+
+The research wallet uses SHRINCSnet's BDK wallet (MIT OR Apache-2.0)
+and rust-miniscript (CC0-1.0). The offline transaction examples are
+public test network data from https://mempool.shrincsnet.com/.
+https://github.com/shrincsnet/bdk-dev
+https://github.com/shrincsnet/rust-miniscript-dev
+See research/README.md and research/Cargo.lock for source revisions.
+
+The research programs use the RISC Zero zkVM and compiler fetched separately.
+See research/tools.py and research/README.md for upstream versions and sources.
+
+The optional PQSB signing implementation is fetched separately for creation.
+The joint signature patch adapts the PQSB implementation by Espresso Systems.
+Copyright (c) 2026 Espresso Systems. See COPYING-pqsb for the MIT terms and
+their scope. See REPRODUCING.md for the source revision and local changes.
+Third-party dependencies retain their respective copyrights and licenses.

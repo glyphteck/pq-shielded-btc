@@ -1,0 +1,142 @@
+diff --git a/qsb2/tx.py b/qsb2/tx.py
+--- a/qsb2/tx.py
++++ b/qsb2/tx.py
+@@ -34,4 +34,6 @@
+ 
+ class Tx:
++    sighash = ALL
++
+     def __init__(self, version=2, locktime=0):
+         self.version, self.locktime = version, locktime
+@@ -81,7 +83,9 @@
+         prevouts = sha256d(b''.join(x.outpoint() for x in self.inputs))
+         sequences = sha256d(b''.join(struct.pack('<I', x.sequence) for x in self.inputs))
++        if self.sighash == 0x81:  # BIP 143 ALL | ANYONECANPAY
++            prevouts = sequences = bytes(32)
+         outs = sha256d(self.outputs_bytes())
+         return (struct.pack('<i', self.version) + prevouts + sequences + i.outpoint() + varint(len(script_code))
+-                + script_code + struct.pack('<qI', amount, i.sequence) + outs + struct.pack('<II', self.locktime, ALL))
++                + script_code + struct.pack('<qI', amount, i.sequence) + outs + struct.pack('<II', self.locktime, self.sighash))
+ 
+     def bip143_digest(self, index, script_code, amount):
+diff --git a/qsb2/predicate.py b/qsb2/predicate.py
+--- a/qsb2/predicate.py
++++ b/qsb2/predicate.py
+@@ -40,6 +40,6 @@
+ 
+ 
+-def items(z0, z1, s, e):
+-    """(T, A, B) for an opening (r, s) that passes with sign e: T in strict DER with type ALL, the keys compressed.
++def items(z0, z1, s, e, hashtype=1):
++    """(T, A, B) for an opening (r, s) that passes with sign e: T in strict DER with the selected hash type, the keys compressed.
+     None when a key would be the point at infinity (the zero-key case; the signer tries another nonce)."""
+     t = ((z0 - z1) * KINV + e * s) % N
+@@ -47,5 +47,5 @@
+     a, b = (c - z1) * RINV % N, (-c - z0) * RINV % N
+     if a == 0 or b == 0: return None
+-    return ecc.der(r, min(t, N - t)), ecc.compress(ecc.mul(a)), ecc.compress(ecc.mul(b))
++    return ecc.der(r, min(t, N - t), hashtype), ecc.compress(ecc.mul(a)), ecc.compress(ecc.mul(b))
+ 
+ 
+diff --git a/qsb2/p2wsh.py b/qsb2/p2wsh.py
+--- a/qsb2/p2wsh.py
++++ b/qsb2/p2wsh.py
+@@ -34,9 +34,11 @@
+ 
+ class Lock:
+-    def __init__(self, scalars, key, limits=LIMITS):
++    def __init__(self, scalars, key, limits=LIMITS, sighash=1):
+         """scalars: the N secret second numbers s_j, entry j at index j - 1. key: the ordinary private key."""
+         self.s, self.key, self.D = list(scalars), key, tuple(limits)
+         self.n, self.h = len(self.s), len(self.D)
+-        self.openings = [ecc.der(pr.r, s) for s in self.s]
++        if sighash not in (1, 0x81): raise ValueError('expected ALL or ALL | ANYONECANPAY')
++        self.sighash = sighash
++        self.openings = [ecc.der(pr.r, s, sighash) for s in self.s]
+         self.coms = [hash160(o) for o in self.openings]
+         self.pub = ecc.compress(ecc.mul(key))
+diff --git a/qsb2/p2wsh_tags.py b/qsb2/p2wsh_tags.py
+--- a/qsb2/p2wsh_tags.py
++++ b/qsb2/p2wsh_tags.py
+@@ -236,22 +236,22 @@
+     a forger (the level's cap); the signer drops a solution that leaves more, and one whose tags cannot be met."""
+ 
+-    def __init__(self, scalars, key, limits, sched, sizes, cutoff):
++    def __init__(self, scalars, key, limits, sched, sizes, cutoff, sighash=1):
+         check_schedule(sched, sizes)
+         if not isinstance(cutoff, int) or isinstance(cutoff, bool) or cutoff < 1: raise ValueError('the cap is a whole number, 1 or more')
+         self.sched, self.sizes, self.cutoff = sched, sizes, cutoff
+         self.groups = len(sizes)
+-        super().__init__(scalars, key, limits)
++        super().__init__(scalars, key, limits, sighash)
+         self.tags = [hashlib.sha256(o).digest() for o in self.openings]
+ 
+     @classmethod
+-    def level(cls, bits, test=False):
++    def level(cls, bits, test=False, sighash=1):
+         """A lock of LEVELS[bits]; test=True puts every position at 59 bytes, for tests only."""
+         limits, n, sched, sizes, cap = LEVELS[bits]
+-        return cls.generate((59,) * len(limits) if test else limits, n, sched, sizes, cap)
++        return cls.generate((59,) * len(limits) if test else limits, n, sched, sizes, cap, sighash)
+ 
+     @classmethod
+-    def generate(cls, limits, n, sched, sizes, cutoff):
++    def generate(cls, limits, n, sched, sizes, cutoff, sighash=1):
+         base = p2wsh.Lock.generate(limits, n)
+-        return cls(base.s, base.key, limits, sched, sizes, cutoff)
++        return cls(base.s, base.key, limits, sched, sizes, cutoff, sighash)
+ 
+     def build(self):
+@@ -309,7 +309,7 @@
+         groups = []
+         for i, (j, e) in enumerate(sol):
+-            T, A, B = pr.items(dig[i + 1], dig[i], self.s[j], e)
++            T, A, B = pr.items(dig[i + 1], dig[i], self.s[j], e, tx.sighash)
+             groups.append([T, A, self.openings[j], B, encode_num(w[i])])
+-        last = ecc.der(*ecc.sign(self.key, dig[-1]))
++        last = ecc.der(*ecc.sign(self.key, dig[-1]), hashtype=tx.sighash)
+         return [last] + [self.tags[tags[g]] for g in sorted(tags)] + [x for g in reversed(groups) for x in g] + [self.script]
+ 
+@@ -375,5 +375,5 @@
+ def to_json(lock, network):
+     return dict(lock='p2wsh-tags', network=network, limits=list(lock.D), schedule=lock.sched, joins=lock.sizes,
+-                cap=lock.cutoff, scalars=['%064x' % x for x in lock.s], key='%064x' % lock.key,
++                cap=lock.cutoff, sighash=lock.sighash, scalars=['%064x' % x for x in lock.s], key='%064x' % lock.key,
+                 script=lock.script.hex(), spent_by=None)
+ 
+@@ -384,5 +384,5 @@
+     the lock with no pins (p2wsh.py). Neither is made any more."""
+     if d.get('lock') != 'p2wsh-tags': return p2wsh_pins.from_json(d)
+-    lock = TagLock([int(x, 16) for x in d['scalars']], int(d['key'], 16), tuple(d['limits']), d['schedule'], d['joins'], d['cap'])
++    lock = TagLock([int(x, 16) for x in d['scalars']], int(d['key'], 16), tuple(d['limits']), d['schedule'], d['joins'], d['cap'], d['sighash'])
+     if lock.script.hex() != d['script']: raise ValueError('the secrets do not give the script of this file')
+     return lock
+diff --git a/qsb2/solver.py b/qsb2/solver.py
+--- a/qsb2/solver.py
++++ b/qsb2/solver.py
+@@ -77,9 +77,9 @@
+ 
+ 
+-def _digest_block(pre):
+-    """One digest: the hash state in front of the block with the locktime, and the working variables after the rounds
+-    of that block that come before the locktime's word."""
+-    cut = (len(pre) - 8) // 64 * 64
+-    mid, at = sha256_midstate(pre[:cut]), len(pre) - 8 - cut
++def _digest_block(pre, field):
++    """One digest: the hash state in front of the block with the signing field, and the working variables after the rounds
++    of that block that come before the field's word."""
++    cut = (len(pre) - field) // 64 * 64
++    mid, at = sha256_midstate(pre[:cut]), len(pre) - field - cut
+     return (struct.pack('<8I', *mid) + struct.pack('<QII', len(pre), len(pre) - cut, at)
+             + struct.pack('<8I', *_compress(mid, pre[cut:], at // 4)) + pre[cut:])
+@@ -98,6 +98,9 @@
+         a, L = pr.bounds(lock.D[i])
+         out += _limbs(L) + _limbs(a - 1) + struct.pack('<II', i, i + 1)
+-    return out + b''.join(_digest_block(tx.bip143_preimage(0, lock.script[at:], amount)) for at in lock.codes)
++    # BIP 143 ends with nSequence, hashOutputs, nLockTime and nHashType.
++    # Joint signers choose nSequence independently under ALL | ANYONECANPAY.
++    field = 44 if tx.sighash == 0x81 else 8
++    return out + b''.join(_digest_block(tx.bip143_preimage(0, lock.script[at:], amount), field) for at in lock.codes)
+ 
+ 
+ def default_solver():

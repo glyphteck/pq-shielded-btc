@@ -1,0 +1,190 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -86,6 +86,10 @@
+   script/script_error.cpp
+   uint256.cpp
+ )
++if(NOT EXISTS "${GLYPHTECK_PROOF_LIBRARY}")
++  message(FATAL_ERROR "the experimental node needs the regtest proof verifier")
++endif()
++target_link_libraries(bitcoin_consensus PRIVATE "${GLYPHTECK_PROOF_LIBRARY}")
+ target_link_libraries(bitcoin_consensus
+   PRIVATE
+     core_interface
+@@ -341,7 +345,7 @@
+     bitcoin_node
+     $<TARGET_NAME_IF_EXISTS:bitcoin_wallet>
+   )
+-  install_binary_component(bitcoind HAS_MANPAGE)
++  set_target_properties(bitcoind PROPERTIES OUTPUT_NAME glyphteck-proof-regtestd)
+ endif()
+ if(ENABLE_IPC AND BUILD_DAEMON)
+   add_executable(bitcoin-node
+diff --git a/src/bitcoind.cpp b/src/bitcoind.cpp
+--- a/src/bitcoind.cpp
++++ b/src/bitcoind.cpp
+@@ -125,6 +125,11 @@
+         return InitError(error->message, error->details);
+     }
+ 
++    if (args.GetChainType() != ChainType::REGTEST || args.GetBoolArg("-networkactive", true) ||
++        args.GetBoolArg("-listen", true)) {
++        return InitError(Untranslated("Experimental proof rules require disconnected regtest (-regtest -networkactive=0 -listen=0)"));
++    }
++
+     // Error out when loose non-argument tokens are encountered on command line
+     for (int i = 1; i < argc; i++) {
+         if (!IsSwitchChar(argv[i][0])) {
+diff --git a/src/clientversion.cpp b/src/clientversion.cpp
+--- a/src/clientversion.cpp
++++ b/src/clientversion.cpp
+@@ -19,7 +19,7 @@
+  * for both bitcoind and bitcoin-qt, to make it harder for attackers to
+  * target servers or GUI users specifically.
+  */
+-const std::string UA_NAME("Satoshi");
++const std::string UA_NAME("GlyphteckProof");
+ 
+ 
+ #include <bitcoin-build-info.h> // IWYU pragma: keep
+diff --git a/src/policy/policy.cpp b/src/policy/policy.cpp
+--- a/src/policy/policy.cpp
++++ b/src/policy/policy.cpp
+@@ -232,7 +232,7 @@
+         if (whichType == TxoutType::NONSTANDARD) {
+             state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs", strprintf("input %u script unknown", i));
+             return state;
+-        } else if (whichType == TxoutType::WITNESS_UNKNOWN) {
++        } else if (whichType == TxoutType::WITNESS_UNKNOWN && !prev.scriptPubKey.IsProofOutput()) {
+             // WITNESS_UNKNOWN failures are typically also caught with a policy
+             // flag in the script interpreter, but it can be helpful to catch
+             // this type of NONSTANDARD transaction earlier in transaction
+diff --git a/src/script/interpreter.cpp b/src/script/interpreter.cpp
+--- a/src/script/interpreter.cpp
++++ b/src/script/interpreter.cpp
+@@ -15,6 +15,7 @@
+ #include <script/script.h>
+ #include <serialize.h>
+ #include <span.h>
++#include <streams.h>
+ #include <tinyformat.h>
+ #include <uint256.h>
+ 
+@@ -29,6 +30,8 @@
+ #include <stdexcept>
+ #include <type_traits>
+ #include <utility>
++
++extern "C" bool glyphteck_verify_proof(const unsigned char* frame, size_t size);
+ 
+ typedef std::vector<unsigned char> valtype;
+ 
+@@ -1928,6 +1931,23 @@
+ }
+ 
+ template <class T>
++bool GenericTransactionSignatureChecker<T>::CheckProof() const
++{
++    if (!txdata || !txdata->m_spent_outputs_ready || nIn >= txTo->vin.size()) return false;
++    const auto& coins = txdata->m_spent_outputs;
++    if (coins.size() != txTo->vin.size() || !coins[nIn].scriptPubKey.IsProofOutput()) return false;
++    // The first native proof input must authenticate every proof coin in this transaction.
++    // The other inputs in that group carry no witness. Their script checks run independently.
++    const auto& witness = txTo->vin[nIn].scriptWitness;
++    for (unsigned int i = 0; i < nIn; ++i) {
++        if (coins[i].scriptPubKey.IsProofOutput()) return witness.empty();
++    }
++    DataStream frame;
++    frame << TX_NO_WITNESS(*txTo) << coins << witness;
++    return glyphteck_verify_proof(reinterpret_cast<const unsigned char*>(frame.data()), frame.size());
++}
++
++template <class T>
+ bool GenericTransactionSignatureChecker<T>::CheckLockTime(const CScriptNum& nLockTime) const
+ {
+     // There are two kinds of nLockTime: lock-by-blockheight
+@@ -2249,6 +2269,9 @@
+         execdata.m_tapleaf_hash_init = true;
+         // Leaves run at every depth of the tree (BIP 360 0.13.0)
+         return ExecuteTapleaf(std::move(stack), witness, control[0] & TAPROOT_LEAF_MASK, script, flags, checker, execdata, serror);
++    } else if (!is_p2sh && witversion == 3 && program.size() == 32) {
++        if (!checker.CheckProof()) return set_error(serror, SCRIPT_ERR_PROOF);
++        return set_success(serror);
+     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
+         return true;
+     } else {
+@@ -2408,6 +2431,8 @@
+ 
+     int witnessversion;
+     std::vector<unsigned char> witnessprogram;
++    // Charge every native proof input, including those sharing a proof.
++    if (scriptPubKey.IsProofOutput()) return 5000;
+     if (scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram)) {
+         return WitnessSigOps(witnessversion, witnessprogram, witness);
+     }
+diff --git a/src/script/interpreter.h b/src/script/interpreter.h
+--- a/src/script/interpreter.h
++++ b/src/script/interpreter.h
+@@ -318,6 +318,7 @@
+         return false;
+     }
+ 
++    virtual bool CheckProof() const { return false; }
+     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
+     {
+          return false;
+@@ -368,6 +369,7 @@
+     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+     bool CheckP521Signature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+     bool CheckShrincsSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
++    bool CheckProof() const override;
+     bool CheckLockTime(const CScriptNum& nLockTime) const override;
+     bool CheckSequence(const CScriptNum& nSequence) const override;
+ };
+@@ -403,6 +405,7 @@
+         return m_checker.CheckShrincsSignature(sig, pubkey, sigversion, execdata, serror);
+     }
+ 
++    bool CheckProof() const override { return m_checker.CheckProof(); }
+     bool CheckLockTime(const CScriptNum& nLockTime) const override
+     {
+         return m_checker.CheckLockTime(nLockTime);
+diff --git a/src/script/script.h b/src/script/script.h
+--- a/src/script/script.h
++++ b/src/script/script.h
+@@ -569,6 +569,9 @@
+      */
+     static bool IsPayToAnchor(int version, const std::vector<unsigned char>& program);
+ 
++    /** Native v3/32 proof output on disconnected regtest. */
++    bool IsProofOutput() const { return size() == 34 && (*this)[0] == OP_3 && (*this)[1] == 32; }
++
+     bool IsPayToScriptHash() const;
+     bool IsPayToWitnessScriptHash() const;
+     bool IsWitnessProgram(int& version, std::vector<unsigned char>& program) const;
+diff --git a/src/script/script_error.cpp b/src/script/script_error.cpp
+--- a/src/script/script_error.cpp
++++ b/src/script/script_error.cpp
+@@ -127,6 +127,8 @@
+             return "Empty public key in tapscript";
+         case SCRIPT_ERR_P2MR_CONTROL_BIT:
+             return "The lowest bit of the first byte of a P2MR control block must be set";
++        case SCRIPT_ERR_PROOF:
++            return "Invalid transaction proof";
+         case SCRIPT_ERR_OP_CODESEPARATOR:
+             return "Using OP_CODESEPARATOR in non-witness script";
+         case SCRIPT_ERR_SIG_FINDANDDELETE:
+diff --git a/src/script/script_error.h b/src/script/script_error.h
+--- a/src/script/script_error.h
++++ b/src/script/script_error.h
+@@ -97,6 +97,9 @@
+     SCRIPT_ERR_OP_CODESEPARATOR,
+     SCRIPT_ERR_SIG_FINDANDDELETE,
+ 
++    /* Native transaction proof */
++    SCRIPT_ERR_PROOF,
++
+     SCRIPT_ERR_ERROR_COUNT
+ } ScriptError;
+ 

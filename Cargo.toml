@@ -1,0 +1,48 @@
+[workspace]
+members = ["regtest", "delivery"]
+default-members = ["."]
+exclude = ["research"]
+resolver = "3"
+
+[package]
+name = "pq-shielded-btc"
+version = "0.1.0"
+edition = "2024"
+description = "Post-quantum Bitcoin research in Rust. Replay shielded BTC payments on Bitcoin Core regtest with no soft fork, or try the optional STARK verifier."
+repository = "https://github.com/glyphteck/pq-shielded-btc"
+readme = "README.md"
+keywords = ["bitcoin", "post-quantum", "shielded-payments", "regtest", "stark"]
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+bitcoin = { version = "0.32.8", features = ["rand-std"] }
+glyphteck-delivery = { path = "delivery" }
+glyphteck-regtest = { path = "regtest" }
+hex = "0.4"
+hkdf = "0.12"
+p3-air = "0.9.0-rc.2"
+p3-batch-stark = "0.9.0-rc.2"
+p3-challenger = "0.9.0-rc.2"
+p3-circuit = { git = "https://github.com/Plonky3/Plonky3-recursion", rev = "3a69ba61f713c8400b14eb3d8f0e52caa13512c7" }
+p3-circuit-prover = { git = "https://github.com/Plonky3/Plonky3-recursion", rev = "3a69ba61f713c8400b14eb3d8f0e52caa13512c7" }
+p3-commit = "0.9.0-rc.2"
+p3-dft = "0.9.0-rc.2"
+p3-field = "0.9.0-rc.2"
+p3-fri = "0.9.0-rc.2"
+p3-koala-bear = "0.9.0-rc.2"
+p3-matrix = "0.9.0-rc.2"
+p3-merkle-tree = "0.9.0-rc.2"
+p3-recursion = { git = "https://github.com/Plonky3/Plonky3-recursion", rev = "3a69ba61f713c8400b14eb3d8f0e52caa13512c7" }
+p3-security = "0.9.0-rc.2"
+p3-symmetric = "0.9.0-rc.2"
+p3-uni-stark = "0.9.0-rc.2"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"
+
+[profile.release]
+overflow-checks = true

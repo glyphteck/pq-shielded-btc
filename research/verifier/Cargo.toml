@@ -1,0 +1,16 @@
+[package]
+name = "glyphteck-verifier"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+bitcoin.workspace = true
+glyphteck-binding.workspace = true
+borsh = { workspace = true, features = ["std"] }
+risc0-circuit-recursion = { version = "=4.2.0", default-features = false }
+risc0-zkvm.workspace = true

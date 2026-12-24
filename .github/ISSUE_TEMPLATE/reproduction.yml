@@ -1,0 +1,46 @@
+name: reproduce a round
+description: share a public fixture result or a difference from the receipt
+body:
+  - type: markdown
+    attributes:
+      value: |
+        use only public fixture data. please keep security concerns private and follow SECURITY.md.
+  - type: dropdown
+    id: round
+    attributes:
+      label: which round did you run?
+      options:
+        - stock core replay
+        - public JSON receipt or independent block reader
+        - private transfer and withdrawal comparison
+        - stock core creation
+        - SHRINCS and Hashstone vectors
+        - offline SHRINCSnet replay (current and archived)
+        - research node replay
+        - research node creation
+        - research pool with 65 depositors
+        - stock policy comparison
+        - research verifier timing
+        - encrypted delivery
+        - wallet recovery
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: source revision and fixture digest if replaying
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: operating system, architecture and tool versions
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: what did you observe?
+      description: compare the tip, balances, fees or timings. include the first differing height if relevant. omit private data and raw logs.
+    validations:
+      required: true

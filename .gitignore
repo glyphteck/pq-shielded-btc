@@ -1,0 +1,8 @@
+target/
+.DS_Store
+__pycache__/
+*.pyc
+.env
+/receipt.json
+/my-round.json
+/my-payments.json

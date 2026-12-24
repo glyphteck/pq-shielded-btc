@@ -1,0 +1,9 @@
+# Public fixture hashes cover the exact serialized bytes.
+fixtures/*.json text eol=lf
+research/fixtures/*.json text eol=lf
+fixtures/*.verifier binary
+research/fixtures/*.bin binary
+
+# A unified diff uses a literal space for blank context, including its final line.
+# Check the source changes with git apply --whitespace=error-all.
+*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

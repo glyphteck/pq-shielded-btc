@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: report a security concern privately
+    url: https://github.com/glyphteck/pq-shielded-btc/security/advisories/new
+    about: keep sensitive details out of public issues and pull requests.

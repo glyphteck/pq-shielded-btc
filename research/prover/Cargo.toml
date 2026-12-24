@@ -1,0 +1,15 @@
+[package]
+name = "glyphteck-prover"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+bitcoin.workspace = true
+glyphteck-binding.workspace = true
+glyphteck-verifier = { path = "../verifier" }
+risc0-binfmt = "=3.0.6"
+risc0-zkos-v1compat = "=2.2.3"
+risc0-zkvm = { workspace = true, features = ["client"] }

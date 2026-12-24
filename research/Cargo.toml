@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+# Keep all local guest crates under this workspace root so Cargo uses
+# workspace-relative source identities when compiling the payment programs.
+members = ["binding", "payments", "programs", "prover", "verifier"]
+default-members = ["."]
+
+[workspace.dependencies]
+bitcoin = "0.32.8"
+borsh = { version = "1.6", default-features = false, features = ["derive"] }
+glyphteck-binding = { path = "binding" }
+glyphteck-payments = { path = "payments" }
+risc0-zkp = { version = "=3.0.6", default-features = false }
+risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["disable-dev-mode"] }
+
+[package]
+name = "glyphteck-proof-research"
+version = "0.1.0"
+edition = "2024"
+description = "Two shielded payment protocols on one disconnected Bitcoin Core research node"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+bdk_wallet = { git = "https://github.com/shrincsnet/bdk-dev", rev = "6c7e049a3416cc3ff1b635511419d62daefa0aec" }
+bitcoin.workspace = true
+borsh = { workspace = true, features = ["std"] }
+glyphteck-binding.workspace = true
+glyphteck-delivery = { path = "../delivery" }
+glyphteck-payments.workspace = true
+glyphteck-prover = { path = "prover" }
+glyphteck-regtest = { path = "../regtest" }
+hex = "0.4"
+hkdf = "0.12"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+shrincs-draft = { package = "shrincs", git = "https://github.com/AppliedPQC/shrincs-rs", rev = "3f02d684fc42b641960b6ce6a6123e31fa12b933", features = ["std"] }
+zeroize = "1"
+
+[dev-dependencies]
+glyphteck-verifier = { path = "verifier" }
+
+# The pinned wallet's P2MR descriptors use this upstream miniscript implementation.
+[patch.crates-io]
+miniscript = { git = "https://github.com/shrincsnet/rust-miniscript-dev", rev = "5365f5e14b8cd98ed564e226441faf93ed03565c" }
+
+[profile.release]
+overflow-checks = true
+
+[profile.guest]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+# The ELF header is part of the guest image. Keep its section offsets
+# independent of the symbol table and its path-dependent strings.
+strip = "symbols"
