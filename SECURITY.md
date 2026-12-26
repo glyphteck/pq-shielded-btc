@@ -1,6 +1,6 @@
 # security and responsible reporting
 
-the software is an unaudited experiment for disconnected regtest only. use disposable keys and test value. never send real bitcoin to a script produced by either demonstration. the [security boundaries](BOUNDARIES.md) describe what the stock experiment verifies. the [research node](research/README.md) uses different consensus rules.
+the l1 wallet and changes to the included node have not been independently audited. the ordinary wallet can produce live bitcoin transactions. use isolated regtest for evaluation. the proof and shielded payment experiments are for disconnected regtest only. use disposable keys and test value. never send real bitcoin to a script produced by either demonstration. the [security boundaries](BOUNDARIES.md) describe what the stock experiment verifies. the [research node](research/README.md) uses different consensus rules.
 
 ## private reports
 

@@ -45,5 +45,17 @@ fn main() -> anyhow::Result<()> {
     if glyphteck_delivery::mix::dispatch()? || pq_shielded_btc::participant::dispatch()? {
         return Ok(());
     }
-    glyphteck_regtest::round::run("clearing", create, replay)
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [cmd, file] if cmd == "replay" => replay(&StockRound::read(file)?),
+        [cmd, dir, file] if cmd == "create" => glyphteck_regtest::round::create(
+            "clearing",
+            std::path::Path::new(file),
+            |store| create(store, dir),
+            replay,
+        ),
+        _ => {
+            anyhow::bail!("expected replay <blocks.json> or create <plan-directory> <blocks.json>")
+        }
+    }
 }

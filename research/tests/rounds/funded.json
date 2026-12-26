@@ -1,0 +1,17 @@
+{
+  "deposits": [
+    { "wallet": "alice", "sats": 4136000 },
+    { "wallet": "bob", "sats": 4136000 },
+    { "wallet": "charlie", "sats": 4136000 },
+    { "wallet": "dana", "sats": 4136000 }
+  ],
+  "payments": [
+    { "from": "alice", "to": "erin", "range": { "min_sats": 1000000, "max_sats": 3000000 } },
+    { "from": "bob", "to": "erin", "range": { "min_sats": 1000000, "max_sats": 3000000 } },
+    { "from": "charlie", "to": "frank", "range": { "min_sats": 1000000, "max_sats": 3000000 } },
+    { "from": "dana", "to": "alice", "range": { "min_sats": 750000, "max_sats": 2250000 }, "withdrawal_sats": 1000000 },
+    { "from": "erin", "to": "frank", "range": { "min_sats": 500000, "max_sats": 1500000 } }
+  ],
+  "withdrawals": ["frank"],
+  "split": { "first_claim_sats": 7000000 }
+}

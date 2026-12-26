@@ -1,14 +1,16 @@
 # working on pq shielded btc
 
-read [the overview](README.md) and [what each component verifies](BOUNDARIES.md) before editing. start with the smallest relevant public example. this is a research project for disconnected bitcoin regtest.
+read [the overview](README.md) and [what each component verifies](BOUNDARIES.md) before editing. start with the smallest relevant public example. use disposable keys and disconnected bitcoin regtest for all local checks. the ordinary node and wallet sdk are separate from experimental payment and consensus rules.
 
 ## choose the owner
 
 | question | start here |
 | --- | --- |
+| how do ordinary transactions and reorgs work? | [l1 wallet and providers](l1/README.md), [node and interoperability checks](BITCOIN.md) |
+| how does a separate app verify a shielded history? | [disconnected readers](reader/README.md) |
 | what did bitcoin confirm? | [public replay](src/carrier.rs), [accounting](src/chain.rs), [receipt example](examples/receipt.rs) |
 | who pays, signs and receives change? | [settlement](src/settlement.rs), [joint signing](src/joint.rs), [participant](src/participant.rs) |
-| who can see private transfers? | [wallet instructions](src/payments.rs), [round rules](src/clearing.rs), [comparison test](src/settlement/private_payments.rs) |
+| who can see private transfers? | [plan](src/plan.rs), [wallet instructions](src/payments.rs), [round rules](src/clearing.rs), [comparison test](tests/rounds/private_payments.rs) |
 | how do public proposals compare? | [research review](RESEARCH.md), [signature vectors](research/examples/shrincs-vectors.rs), [node verifier](research/examples/hashstone-vectors.cpp), [Hashstone and archived signet blocks](research/src/shrincsnet.rs) |
 | what does a note prove? | [ledger](src/ledger.rs), [single spend](src/single.rs), [aggregation](src/agg.rs) |
 | what survives a restart? | [wallet](src/wallet.rs), [delivery](delivery/src/lib.rs), [recovery](delivery/src/recovery.rs) |

@@ -1,6 +1,6 @@
 # how much needs to change in bitcoin?
 
-**the reason to change consensus here is independent withdrawal.** today the four funders must authorize the final payout. for a shared pool to pay a recipient on its own proof, bitcoin must also enforce what the proof says about the actual spend, including how much remains for everyone else.
+**the reason to change consensus here is independent withdrawal.** on stock bitcoin each funder must authorize the final payout. for a shared pool to pay a recipient on its own proof, bitcoin must also enforce what the proof says about the actual spend, including how much remains for everyone else.
 
 ## what changes in the research build?
 
@@ -20,11 +20,11 @@ the conceptual minimum for shared state in this design is a transaction-bound au
 | who holds principal? | individual funders until the joint payment confirms | one state output backs the pool until withdrawal |
 | who checks transfers? | wallets and public readers | each upgraded node verifies the program proof |
 | what if a funder leaves? | private payments can stay pending. confirmed withdrawals remain spendable | a recipient can submit its own proof against current state |
-| what becomes public? | four funding paths, proof records, six equal payouts and later spends | each state update, commitments, spend markers, pool balance, deposits and withdrawals |
+| what becomes public? | funding paths, proof records, final payouts and later spends | each state update, commitments, spend markers, pool balance, deposits and withdrawals |
 | what does a returning wallet need? | blocks, note seed, one-time keys and retained signing records | blocks, a 32-byte seed and the agreed program. a new proof needs access to a prover |
 | personal spend | one-time [PQSB](BOUNDARIES.md#cryptographic-scope) script with ECDSA checks | stateless SHRINCS |
 
-stock publication puts the entire padded transcript in ordinary output data. the 1,568,000 transcript bytes alone use 6,272,000 weight units. that exceeds [one bitcoin block](https://bips.dev/141/) before any signatures or transaction overhead. each payment carrier must separately meet the [standard transaction weight limit](https://github.com/bitcoin/bitcoin/blob/v32.1/src/policy/policy.h) and the local [data policy](https://bitcoincore.org/en/releases/30.0/). one transaction per block is a test schedule.
+stock publication puts the entire padded transcript in ordinary output data. in the [recorded round](RECEIPT.md), the 1,568,000 transcript bytes alone use 6,272,000 weight units. that exceeds [one bitcoin block](https://bips.dev/141/) before any signatures or transaction overhead. each payment carrier must separately meet the [standard transaction weight limit](https://github.com/bitcoin/bitcoin/blob/v32.1/src/policy/policy.h) and the local [data policy](https://bitcoincore.org/en/releases/30.0/). one transaction per block is a test schedule.
 
 ## stock policy and block acceptance
 
@@ -52,7 +52,7 @@ no. the [shielded bitcoin paper](https://eprint.iacr.org/2026/2749) describes pr
 
 [bitcoin PIPEs v2](https://eprint.iacr.org/2026/186) proposes using witness encryption to make access to a bitcoin signing key depend on satisfying a condition. bitcoin would see a standard schnorr signature. that proposal alone would leave an elliptic-curve signature in the spending path.
 
-our stock wallets spend pending notes twice inside the round and pay only the six final balances on bitcoin. this costs custody flexibility. a late withdrawal requires the funders' cooperation. the research build enforces the shared program directly. [related work](RESEARCH.md#comparing-private-payments) compares the underlying assumptions.
+our stock wallets can spend pending notes again inside the round. a joint transaction pays the final balances on bitcoin. until confirmation, withdrawing requires the funders' cooperation. the research build enforces the shared program directly. [related work](RESEARCH.md#comparing-private-payments) compares the underlying assumptions.
 
 ## why these rules?
 

@@ -1,0 +1,10 @@
+{
+  "wallets": [
+    { "name": "alice", "deposit_sats": 1040003 },
+    { "name": "bob", "deposit_sats": 730007 },
+    { "name": "charlie", "deposit_sats": 0 }
+  ],
+  "refunds": [314159],
+  "batches": [["alice", "bob"], ["charlie"]],
+  "fragments_per_funder": 4
+}

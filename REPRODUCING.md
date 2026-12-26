@@ -1,10 +1,110 @@
 # reproducing the round
 
-start with the [public replay](README.md#replay-the-public-round). the fixture is public data. a fresh creation generates different keys, commitments, proofs and transaction ids. the fixed funding terms set the miner and service fee budgets.
+the [public replay](README.md#replay-the-public-round) checks a recorded round with stock bitcoin core. the [receipt](RECEIPT.md) describes that recording. a fresh run generates new keys, commitments, proofs, transactions and block hashes.
 
-an interrupted `create` resumes with the original output path. the [local checkpoint](BOUNDARIES.md#backup-requirements) holds disposable private wallet state outside the project. never share it. a resumed round reuses its signed transactions. newly mined block timestamps and tip hashes can change.
+## verify a single transfer
+
+the [transfer example](examples/transfer.rs) takes two disposable amounts in sats. the first funds a synthetic note and the second pays a recipient. choose a smaller payment so the sender gets change.
+
+```sh
+CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 cargo run --release --locked --example transfer -- 100000 35000
+```
+
+this creates one new proof. the example encodes the payment, verifies it from the public bytes, rejects a repeat and checks each wallet’s balance. it never starts a node, signs a bitcoin transaction or writes a wallet. use the [recorded round](README.md#replay-the-public-round) to check bitcoin settlement without creating proofs.
+
+## create a round
+
+the stock runner reads a directory of local instructions. [the forwarding test](tests/rounds/forward) starts with one deposit. the first recipient spends part of the payment before settlement. each wallet receives its remaining balance in a separate public bitcoin output.
+
+use rust, cargo, a C compiler, the [included node](BITCOIN.md#build-the-node) or upstream `bitcoind`, python 3.12 or later, git, a unix shell and a C++17 compiler available as `g++`. the [preparation script](prepare.py) verifies a pinned PQSB archive, extracts the signing modules, applies the [joint signing patch](joint-sighash.patch) and builds the signer under `target/`. see [build inputs](#build-inputs). the reference machine ran rust 1.98.1 and bitcoin core 32.1 on apple silicon.
+
+```sh
+python3 prepare.py
+cargo run --release --locked -- create tests/rounds/forward ./my-round.json
+cargo run --release --locked -- replay ./my-round.json
+```
+
+choose an unused output filename. setting `CARGO_BUILD_JOBS=2` and `RAYON_NUM_THREADS=2` limits parallel work. creation can take hours. the [signers](src/joint.rs) try common transaction drafts until every funder can sign. readiness counts show progress within a draft. the runner checks mempool admission, restarts wallets, exercises reorganizations and replays the result on a fresh node before saving it.
+
+if interrupted, repeat the same command with the same input files and output path. [disposable recovery state](BOUNDARIES.md#backup-requirements) lives outside the checkout under `~/.local/state/glyphteck-shielded-bitcoin/`. keep it private. a successful run removes the recovery state. your input files remain on disk.
+
+### write a payment plan
+
+put `round.json` and the senders’ orders in a local directory. pass that directory after `create` and choose a new output path. [the schedule](tests/rounds/forward/round.json) sets funding and payment order. the runner shuffles invoices within each deposit amount and assigns local names. use up to 64 letters, digits, underscores or hyphens. names must be distinct even ignoring case. `round` is reserved. each wallet has one final withdrawal.
+
+| field | meaning |
+| --- | --- |
+| `wallets` | a list of names and public `deposit_sats` amounts. zero means the wallet starts empty. positive amounts can differ. the runner funds miner and publisher fees separately. |
+| `refunds` | deposit amounts for independent cancellation and restart checks. these deposits never enter the note ledger. use an empty list to omit cancellations. |
+| `batches` | ordered groups of independent senders. the runner groups the senders in fours for the pinned recursive verifier. each remaining sender uses an individual SHA-256 proof. put dependent payments in later groups. |
+| `fragments_per_funder` | publication budget per funding wallet. each fragment carries 98,000 bytes. fees cover the full padded size. a transcript that exceeds this budget cannot settle. |
+
+each sender supplies a file named after its wallet, such as [alice.json](tests/rounds/forward/alice.json) or [bob.json](tests/rounds/forward/bob.json). add one order per appearance in the schedule, in order. `to` is a different wallet in the directory. `sats` is a positive integer. the optional `attachment` holds a content type and a byte array. a wallet with no orders needs no file.
+
+**these are plaintext local inputs.** only the sending wallet process reads its orders. anyone with access to the directory can read them too. keep your own inputs outside the repository. the public block file contains neither the schedule nor the order files.
+
+the [combined payment test](tests/rounds/combine) uses different deposit sizes. its recipient spends both incoming notes to send more than either note was worth. to try a different amount, change the payer’s order and leave the schedule alone. to add a payment, add the sender to a batch and put the corresponding order in that sender’s file.
+
+### what limits a round?
+
+- **spending.** a transfer needs positive change. a single payment can spend one or two notes. each aggregated payment spends one. each wallet must finish with one or two unspent notes and enough sats to collect a non-dust output after fees.
+- **publication.** multiply the number of funders by `fragments_per_funder` and then by 98,000 to get the byte budget. it must cover every envelope and its four-byte length. funders commit to this budget before signing. raising it adds a miner fee for every extra fragment, even when it carries padding.
+- **size.** the [relay](delivery/src/mix.rs) limits each batch to 16 MiB. the [file reader](regtest/src/round.rs) limits each input and the saved block file to 16 MiB.
+
+a small round with a single funder and distinctive balances can reveal much of the payment history. compare [what an observer sees](BOUNDARIES.md#what-an-observer-sees) with what you know from the order files.
+
+## use the reader in another wallet
+
+the [rust example](examples/receipt.rs) exports a verified public receipt. the JSON includes settlement costs, the withdrawal outpoints and a SHA-256 digest for every data output. node progress goes to stderr.
+
+```sh
+cargo run --release --locked --example receipt -- fixtures/regtest.json > receipt.json
+```
+
+to replay a public round from another rust project, pin the library to the release below. it reads both the published fixture and rounds created from your own plans. the library returns the [confirmed amounts and original bytes](src/chain.rs) after stopping its temporary node.
+
+```toml
+[dependencies]
+pq-shielded-btc = { git = "https://github.com/glyphteck/pq-shielded-btc", tag = "v0.2.0" }
+```
+
+```rust
+use pq_shielded_btc::StockRound;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::env::args_os().nth(1).expect("provide a public round file");
+    let receipt = StockRound::read(file)?.replay()?;
+    let round = receipt.settlement;
+    println!("{} transfers, {} withdrawals, {} miner sats",
+             round.transfers, round.payouts.len(), round.miner_sats);
+    Ok(())
+}
+```
+
+pass the path to [the public round](fixtures/regtest.json) as the first argument and [compare the records](#compare-a-receipt) with your own bitcoin reader. keep your wallet accounts and private keys separate.
+
+## measure private delivery
+
+```sh
+cargo run --release --locked -- privacy
+cargo run --release --locked -p glyphteck-delivery --example recovery
+```
+
+the first command starts three loopback relays and groups of up to 128 local wallet clients. each client registers four destinations, sends one encrypted payment message to a different client and finds its own message by scanning every delivery. no bitcoin node or signing tools are needed. [what this measures](BOUNDARIES.md#what-the-transport-measures) explains why the client count cannot be read as an anonymity set. the second command exercises the [one-time decision store](BOUNDARIES.md#backup-requirements) across process exits and snapshot recovery.
+
+## optional research checks
+
+the first command checks [published signature vectors](RESEARCH.md#signature-compatibility) in rust and C++ with python 3.12+, cargo, git and a C++20 compiler. the second reads [current and archived SHRINCSnet blocks](research/README.md#shrincsnet-interoperability). neither needs a signet wallet. the third builds [a bitcoin core research node with Hashstone and a proof rule](research/README.md#run-the-optional-build) and replays a shared pool and a separate two-claim payment on disconnected regtest.
+
+```sh
+python3 research/run.py vectors
+python3 research/run.py shrincsnet
+python3 research/run.py replay research/fixtures/funded-regtest.json
+```
 
 ## observations
+
+the heights, counts and amounts below describe the [published fixture](RECEIPT.md).
 
 | observer | evidence |
 | --- | --- |
@@ -16,9 +116,19 @@ an interrupted `create` resumes with the original output path. the [local checkp
 
 for an independent reproduction, record the operating system, rust and bitcoin core versions, command, public file digest and first unexpected block height. compare the note root and block hashes only for the same fixture. the [settlement checks](tests/settlement.rs) can also reconcile the fixture offline once cargo has the dependencies. run `cargo test --release --locked --test settlement` from this directory.
 
+## how the reader derives a round
+
+the public file carries the same `gsn1` records for all schedules. the [reader](src/plan.rs) counts the funding blocks before the coinbase maturity interval. the transaction whose last push is `gsn1` followed by byte 2 and a 32-byte digest identifies settlement. its input count gives the active funding count. each spendable output must have a matching withdrawal proof.
+
+the excess funding coins identify deposits refunded before the round. all remaining transactions between refunds and settlement must divide into equal-length publication chains, one per active deposit. the reader reconstructs every output and fee and verifies every signature profile. it checks one collection per withdrawal and per publisher output. block positions alone confer no credit.
+
+the [funding commitment](src/settlement.rs) includes a quote header and all funding rows. the header uses whole-sat averages, rounded down, for principal per funder and principal per withdrawal. the quoted source and reserve in the header use that average principal plus the relevant fees. each serialized row binds its actual source outpoint, output amount and scripts. the actual reserve is that funder's own principal plus a joint fee share. withdrawal amounts come from the terminal proofs.
+
+read length-prefixed envelopes until zero padding or the end of the transcript. the final records must be individual withdrawals in ascending payout-script order, one per spendable settlement output. earlier records are payments. a single proof can use one or two input markers. an aggregate uses one per spend. payments create a recipient note and change and have no public outflow. after each verified payment envelope, bind its exact encoding into the ledger. all terminal proofs use that final ledger and root, add no notes and exhaust the funded balance. the detailed positions below refer to the published recording.
+
 ## compare a receipt
 
-run the [receipt example](README.md#use-the-reader-in-another-wallet). stdout contains one JSON object. the round totals include every confirmed spend except coinbase transactions. `live_sats` includes funding change and collections. `backing_sats` counts only the coins backing outstanding notes.
+run the [receipt example](#use-the-reader-in-another-wallet). stdout contains one JSON object. the round totals include every confirmed spend except coinbase transactions. `live_sats` includes funding change and collections. `backing_sats` counts only the coins backing outstanding notes.
 
 - `settlement` covers heights 112–128. the bitcoin payout amounts and scripts in `payouts` are public. the reader has no list of individual transfer values.
 - `publications` contains five deposits, sixteen fragments and one final commitment. compare each record’s height, zero-based output index and transaction id in display order, excluding the witness from the txid.
@@ -82,7 +192,16 @@ use `W = 4 × base_bytes + 2 + 3929 × input_count` for the quoted maximum weigh
 
 ### research transactions
 
-the [research fixture](research/README.md#recorded-round) uses a different settlement format. its only json field is `blocks`. follow the first four coinbase outputs into the pool and the fifth into the split payment. each deposit puts pool backing at output zero and returns the unused funding at output one. the opening metadata is the final output. a continuing program keeps output zero and pays withdrawals at output one. the last split claim takes output zero and closes that program. heights 106, 115 and 120–123 carry a single SHRINCS signature. at 107–109 the depositor signs input zero and the pool proof is on input one. the remaining nine transactions carry one proof on input zero. derive the input type from its previous output. v2/32 is P2MR and v3/32 is program state in this build. for each personal input, the witness item sizes are 5,777, 50 and 1 bytes. recompute [the Hashstone leaf](research/PROTOCOL.md#what-the-sample-programs-check) and compare it to the 32-byte root in the spent coin. the [research reader](research/src/funded.rs) checks both image IDs, reconstructs both states and compares every fee with the quote. use [the wire description](research/PROTOCOL.md) for the exact locking script and journal.
+the [research fixture](research/README.md#recorded-round) uses a different settlement format. its only json field is `blocks`. follow the first four coinbase outputs into the pool and the fifth into the split payment. each deposit puts pool backing at output zero and returns the unused funding at output one. the opening metadata is the final output. a continuing program keeps output zero and pays withdrawals at output one. the last split claim takes output zero and closes that program. heights 106, 115 and 120–123 carry a single SHRINCS signature. at 107–109 the depositor signs input zero and the pool proof is on input one. the remaining nine transactions carry one proof on input zero. derive the input type from its previous output. v2/32 is P2MR and v3/32 is program state in this build. for each personal input, the witness item sizes are 5,777, 50 and 1 bytes. recompute [the Hashstone leaf](research/PROTOCOL.md#what-the-sample-programs-check) and compare it to the 32-byte root in the spent coin. the [research reader](research/src/funded/reader.rs) checks both image IDs, reconstructs both states and compares every fee with the quote. use [the wire description](research/PROTOCOL.md) for the exact locking script and journal.
+
+## inspect the implementation
+
+- [payment instructions](src/payments.rs), [batch and withdrawal rules](src/clearing.rs) and the [wire format](REPRODUCING.md#read-the-blocks-independently)
+- [wallet processes](src/participant.rs), [joint signing](src/joint.rs), [wallet](src/wallet.rs), [delivery](delivery/src/lib.rs) and [one-time bitcoin keys](src/pqsb.rs)
+- [local proofs and aggregation](src/agg.rs), [single spends](src/single.rs) and the [shared note tree](src/sha256_hash.rs)
+- [settlement plans](src/settlement.rs), [proof verification](src/ledger.rs) and [public accounting](src/chain.rs)
+- [encrypted recovery](delivery/src/recovery.rs), [batch transport](delivery/src/mix.rs), [round creation](src/carrier.rs) and the [local node](regtest/src/lib.rs)
+- [personal coins](research/src/p2mr.rs), [transaction proof verifier](research/verifier/src/lib.rs), [pool](research/payments/src/pool.rs), [split payment](research/payments/src/split.rs) and [research round](research/src/funded.rs)
 
 ## build inputs
 

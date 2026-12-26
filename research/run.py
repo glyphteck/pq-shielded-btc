@@ -128,14 +128,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("privacy", help="measure encrypted delivery across local wallet processes")
-    commands.add_parser("scale", help="fund 65 independent accounts and redeem on a restarted node")
+    commands.add_parser("scale", help="fund independent accounts and redeem on a restarted node").add_argument("plan", type=Path)
     commands.add_parser("node", help="build just the generic research node")
     commands.add_parser("vectors", help="compare both Rust libraries and the Hashstone C++ verifier")
     commands.add_parser("shrincsnet", help="check Hashstone and archived signet spends offline")
     commands.add_parser("images", help="build both payment programs and print their IDs")
-    for command in ("create", "replay"):
-        commands.add_parser(command).add_argument("blocks", type=Path)
+    create = commands.add_parser("create")
+    create.add_argument("plan", type=Path)
+    create.add_argument("blocks", type=Path)
+    commands.add_parser("replay").add_argument("blocks", type=Path)
     args = parser.parse_args()
+    if args.action in ("create", "scale") and not args.plan.is_file():
+        parser.error("provide a local plan file")
     if args.action == "replay" and not args.blocks.is_file():
         parser.error("replay requires a public block file")
     if args.action == "create" and (args.blocks.exists() or not args.blocks.parent.is_dir()):
@@ -157,6 +161,8 @@ def main():
         env["GLYPHTECK_PROVER"] = str(prover)
     cargo("glyphteck-proof-research")
     command = [TARGET / "release/glyphteck-proof-research", args.action]
+    if args.action in ("create", "scale"):
+        command.append(args.plan.resolve())
     if args.action in ("create", "replay"):
         command.append(args.blocks.resolve())
     subprocess.run(command, env=env, check=True)

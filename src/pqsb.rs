@@ -50,20 +50,28 @@ pub(crate) fn fee_share(count: usize, outputs: &[TxOut]) -> u64 {
 }
 
 pub(crate) fn verify_payment(coin: &Coin, tx: &Transaction, outputs: &[TxOut]) -> Result<u64> {
-    verify_inputs(std::slice::from_ref(coin), tx, outputs)
+    verify_inputs(std::slice::from_ref(coin), tx, outputs, Purpose::Individual)
 }
 
 /// All contributions commit to every output. The final receipt also checks the
 /// agreed roster against the actual previous outputs and the exact fee shares.
-pub(crate) fn verify_inputs(coins: &[Coin], tx: &Transaction, outputs: &[TxOut]) -> Result<u64> {
+pub(crate) fn verify_inputs(
+    coins: &[Coin],
+    tx: &Transaction,
+    outputs: &[TxOut],
+    purpose: Purpose,
+) -> Result<u64> {
     ensure!(
         !coins.is_empty() && coins.len() == tx.input.len() && tx.output == outputs,
         "payment changed"
     );
-    let (version, mode) = if coins.len() == 1 {
-        (Version::TWO, 1)
-    } else {
-        (Version::ONE, 0x81)
+    // Even a sole funder signs the complete distribution with its reserve key.
+    let (version, mode) = match purpose {
+        Purpose::Individual => {
+            ensure!(coins.len() == 1, "expected an independent spend");
+            (Version::TWO, 1)
+        }
+        Purpose::Joint => (Version::ONE, 0x81),
     };
     ensure!(tx.version == version, "unexpected transaction version");
     let mut available = 0u64;

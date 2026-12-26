@@ -42,11 +42,22 @@ fn number(mut reader: impl Read) -> Result<usize> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
+/// Check the capacity before starting a group of local processes.
+pub fn check_batch(count: usize, width: usize) -> Result<()> {
+    ensure!(
+        (1..=512).contains(&count) && (1..=TRANSACTION_WIDTH).contains(&width),
+        "invalid relay batch dimensions"
+    );
+    ensure!(
+        count * ingress(width) <= 16 * 1024 * 1024,
+        "relay batch exceeds 16 MiB"
+    );
+    Ok(())
+}
+
 impl Batch {
     fn check(&self) -> Result<()> {
-        ensure!((1..=512).contains(&self.count) && (1..=TRANSACTION_WIDTH).contains(&self.width));
-        ensure!(self.count * (self.width + HOPS * OVERHEAD) <= 16 * 1024 * 1024);
-        Ok(())
+        check_batch(self.count, self.width)
     }
 
     fn encode(&self) -> Vec<u8> {

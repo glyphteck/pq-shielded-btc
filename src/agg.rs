@@ -1,5 +1,5 @@
 //! binary aggregation of local spend proofs using Plonky3 recursion.
-//! the four-sender fixture publishes the root proof and all four public spend bodies.
+//! the root proof covers the ordered public spend bodies in a batch.
 //! proof and transaction sizes must be measured for each configuration.
 use crate::{
     sha256_hash::{Digest, InputNote, OutputNote},

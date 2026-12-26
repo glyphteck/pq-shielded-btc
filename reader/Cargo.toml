@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["research"]
+default-members = ["."]
+
+[workspace.dependencies]
+anyhow = "1"
+glyphteck-bitcoin = { path = "../l1" }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+# Match the research node's P2MR descriptor dependency.
+miniscript = { git = "https://github.com/shrincsnet/rust-miniscript-dev", rev = "5365f5e14b8cd98ed564e226441faf93ed03565c" }
+
+[package]
+name = "glyphteck-bitcoin-reader"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+glyphteck-bitcoin.workspace = true
+hex.workspace = true
+pq-shielded-btc = { path = ".." }
+serde.workspace = true
+serde_json.workspace = true
+
+[profile.release]
+overflow-checks = true

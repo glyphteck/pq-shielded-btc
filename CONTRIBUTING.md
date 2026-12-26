@@ -7,12 +7,14 @@ anyone can contribute code, documentation, independent measurements or an implem
 | try this | what to share |
 | --- | --- |
 | reproduce the [stock receipt](RECEIPT.md) on another platform | the smallest setup that worked, versions, block hash and fee total |
-| read [the whole round](REPRODUCING.md#compare-a-receipt) with a different bitcoin library | a small example that matches all 22 output locations, lengths and digests, or the first differing record |
-| explain the joint payment at height 128 | trace the four inputs and six equal outputs. distinguish what the public chain shows from what the test driver knows |
+| read [the whole round](REPRODUCING.md#compare-a-receipt) with a different bitcoin library | compare the data outputs, lengths and digests with the receipt. share the first difference or a matching implementation |
+| try a different [payment plan](REPRODUCING.md#write-a-payment-plan) | explain which balances an observer can infer from the deposits and payouts. use only disposable test data |
 
 use the [reproduction form](https://github.com/glyphteck/pq-shielded-btc/issues/new?template=reproduction.yml) for results, including successful runs. small changes can go straight to a pull request. if you use an agent, start with [the code map](AGENTS.md), check its work yourself and submit one focused report. use [private reporting](SECURITY.md) for security concerns.
 
 ## local checks
+
+for ordinary bitcoin changes, start with the [standalone sdk](l1/README.md#checks). [the node guide](BITCOIN.md) describes the core base, the local changes and isolated interoperability checks. keep the sdk usable without the daemon and keep experimental consensus changes inside the [research node](research/README.md).
 
 from the project root, with rust and a native build toolchain, the accounting checks need no node, prover service or wallet. cargo fetches dependencies on first use.
 
@@ -20,7 +22,19 @@ from the project root, with rust and a native build toolchain, the accounting ch
 cargo test --release --locked --test settlement
 ```
 
-the [checks](tests/settlement.rs) reconstruct who paid for publication, reconcile the full funding amount and verify the independent collections. to compare two sets of private payments using the same funding data and six payouts, run the [accounting example](src/settlement/private_payments.rs) with `cargo test --release --locked --lib different_private_payments_same_six_public_withdrawals`. it generates real proofs and takes longer than reading the fixture.
+the [plan tests](tests/rounds/plan.rs) check the sender schedule and funding budget without creating proofs. the [single transfer example](REPRODUCING.md#verify-a-single-transfer) creates exactly one proof. the [combined payment test](tests/rounds/combine) generates several proofs to check that a recipient can merge two notes and spend more than either one alone. these checks need no bitcoin node or signer.
+
+```sh
+cargo test --release --locked --lib plan::tests
+```
+
+to exercise the combined payment, run
+
+```sh
+cargo test --release --locked --lib independent_orders_can_combine_unequal_receipts_and_exit
+```
+
+the [accounting checks](tests/settlement.rs) trace publication costs, funding and independent collections. the [comparison test](tests/rounds/private_payments.rs) constructs two different private payment histories with the same public payouts. generating the recursive proofs takes substantially more time and memory than replaying them.
 
 to cover the default workspace, including proof generation and wallet recovery, run
 
@@ -54,7 +68,7 @@ the [local delivery workload](BOUNDARIES.md#what-the-transport-measures) is usef
 
 two smaller experiments isolate [stock mempool policy](CONSENSUS.md#stock-policy-and-block-acceptance) and [proof verification time](research/README.md#measuring-the-verifier). both read public blocks without signing or proving.
 
-to measure wallet recovery, use the [process restart exercise](BOUNDARIES.md#backup-requirements). the [larger pool](research/README.md#exercise-a-larger-pool) also checks recovery with 65 funded wallets. include the number of restored wallets, the final position count and the collected amount. this run generates fresh keys and blocks, so its tip will differ.
+to measure wallet recovery, use the [process restart exercise](BOUNDARIES.md#backup-requirements). the [larger pool](research/README.md#exercise-a-larger-pool) checks recovery with the wallet count in the supplied plan. include the number of restored wallets, the final position count and the collected amount. this run generates fresh keys and blocks, so its tip will differ.
 
 for a new research wallet, start with [the byte-level example](research/PROTOCOL.md#interoperability-vector). the [binding](research/binding/src/lib.rs) and [local prover](research/prover/src/lib.rs) are independent of the sample applications. the node build and payment programs can be reproduced separately. include the node digest, guest image IDs and the heights of the relevant spends when sharing results.
 
@@ -78,3 +92,9 @@ a reproduction report is useful even when everything matches. include the source
 the project uses the [Apache License 2.0](LICENSE). you retain the copyright in your contributions. contributions submitted for inclusion use the same license. identify the source and license of any third-party material you add and preserve applicable [notices](NOTICE).
 
 keep discussion constructive and technical. send security concerns through the [private reporting channel](SECURITY.md).
+
+## credits
+
+the experiments build on [bitcoin core](https://github.com/bitcoin/bitcoin), [Hashstone](https://github.com/bitcoin-hashstone/bitcoin), [SHRINCSnet](https://shrincsnet.com/) and its [BDK wallet](https://github.com/shrincsnet/bdk-dev), [AppliedPQC's SHRINCS implementation](https://github.com/AppliedPQC/shrincs-rs), [shielded bitcoin research](https://github.com/77ph/shielded-bitcoin), [PQSB](https://github.com/EspressoSystems/PQSB), [rust-bitcoin](https://github.com/rust-bitcoin/rust-bitcoin), [RISC Zero](https://github.com/risc0/risc0/releases/tag/v3.2.0), [Plonky3](https://github.com/Plonky3/Plonky3) and [Plonky3 recursion](https://github.com/Plonky3/Plonky3-recursion). see the [stock lockfile](Cargo.lock) and [research lockfile](research/Cargo.lock) for pinned rust dependencies.
+
+dependencies retain their own licenses. the separately fetched PQSB implementation is subject to its [upstream license scope](https://github.com/EspressoSystems/PQSB/blob/3580b122962cca4089b92ae11cbd0ab1791682c5/LICENSE).

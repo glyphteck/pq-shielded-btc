@@ -1,0 +1,2 @@
+# A space is the unified diff marker for a blank context line.
+*.patch text eol=lf whitespace=-blank-at-eol

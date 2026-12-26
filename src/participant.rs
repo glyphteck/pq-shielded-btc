@@ -1,16 +1,17 @@
 //! One wallet per process. The driver sees public funding and the completed
 //! transcript. Amounts and witness material stay inside the proving wallets.
 use crate::{
-    chain::{Chain, PUBLISHED},
+    Plan,
+    chain::Chain,
     joint::{INVOICE_PACKET, WALLET_PACKET, packet},
     ledger::Envelope,
-    payments::{Directory, Invoice, Payments, recover},
+    payments::{Directory, Instructions, Invoice, Payments, recover},
     pqsb::{Destination, Key as LocalKey, KeyBackup, Purpose, destination},
-    settlement::{PRINCIPAL, Partitions, Row, deposit, sweep},
+    settlement::{Partitions, Row, deposit, sweep},
     wallet::Wallet,
 };
 use anyhow::{Context, Result, ensure};
-use bitcoin::{ScriptBuf, Transaction, TxOut, Wtxid, consensus::deserialize, hashes::Hash as _};
+use bitcoin::{ScriptBuf, Transaction, TxOut, Wtxid, hashes::Hash as _};
 use glyphteck_delivery::{
     local::{self, Session, encode},
     mix,
@@ -21,7 +22,13 @@ use glyphteck_regtest::{
     relay::{Outbox, Pending, Source},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{cell::RefCell, collections::BTreeMap, env, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 use zeroize::Zeroizing;
 
 const WORKER: &str = "__stock-wallet";
@@ -32,10 +39,11 @@ enum Request {
     Reopen,
     Release(Wtxid, Vec<u8>),
     Restore(Destination),
-    Deposit(Coin, Destination, Destination),
+    Deposit(Coin, Destination, Destination, Plan, u64),
     Sweep(Coin, Destination),
-    Register(Vec<u8>),
-    Begin(Vec<String>, Vec<Row>, Directory),
+    Register(Vec<u8>, u64),
+    Load(Directory, PathBuf, u64),
+    Begin(Vec<String>, Vec<Row>),
     Prove,
     Submit(Vec<u8>),
     Apply(Vec<u8>),
@@ -70,9 +78,13 @@ impl Key {
         coin: Coin,
         owner: Destination,
         change: Destination,
+        plan: &Plan,
+        sats: u64,
     ) -> Result<Pending<Agent>> {
         ensure!(self.address() == destination(&coin.output)?);
-        let id = self.agent.ask(Request::Deposit(coin, owner, change))?;
+        let id = self
+            .agent
+            .ask(Request::Deposit(coin, owner, change, plan.clone(), sats))?;
         Ok(Pending::new(self.agent, id))
     }
     pub fn sweep(self, coin: Coin, to: Destination) -> Result<Pending<Agent>> {
@@ -116,17 +128,20 @@ impl Agent {
         })
     }
 
-    pub fn register(&self, address: Vec<u8>) -> Result<()> {
-        self.ask(Request::Register(address))
+    pub fn register(&self, address: Vec<u8>, deposit: u64) -> Result<()> {
+        self.ask(Request::Register(address, deposit))
     }
-    pub fn begin(&self, chain: &Chain, rows: &[Row], directory: &Directory) -> Result<()> {
-        self.ask(Request::Begin(
-            chain.blocks.clone(),
-            rows.to_vec(),
+    pub fn load(&self, directory: &Directory, path: &Path, deposit: u64) -> Result<()> {
+        self.ask(Request::Load(
             directory.clone(),
+            path.to_path_buf(),
+            deposit,
         ))
     }
-    pub fn prove(&self) -> Result<()> {
+    pub fn begin(&self, chain: &Chain, rows: &[Row]) -> Result<()> {
+        self.ask(Request::Begin(chain.blocks.clone(), rows.to_vec()))
+    }
+    pub fn prove(&self) -> Result<bool> {
         self.ask(Request::Prove)
     }
     pub fn submit_packet(&self, address: Vec<u8>) -> Result<()> {
@@ -187,13 +202,7 @@ struct Owner {
     seed: Backup,
     keys: BTreeMap<Destination, KeyBackup>,
     round: Option<Round>,
-}
-fn chain(blocks: Vec<String>) -> Result<Chain> {
-    let raw = blocks
-        .into_iter()
-        .map(|b| Ok(deserialize(&hex::decode(b)?)?))
-        .collect::<Result<Vec<_>>>()?;
-    Chain::from_blocks(raw)
+    instructions: Option<Instructions>,
 }
 
 impl Owner {
@@ -209,8 +218,10 @@ impl Owner {
         Ok(key)
     }
 
-    fn begin(&mut self, deposits: Chain, rows: Vec<Row>, directory: Directory) -> Result<()> {
+    fn begin(&mut self, blocks: Vec<String>, rows: Vec<Row>) -> Result<()> {
         ensure!(self.round.is_none(), "payment already in progress");
+        let instructions = self.instructions.take().context("no wallet instructions")?;
+        let deposits = Chain::from_blocks(Chain::decode(&blocks)?, instructions.terms)?;
         let mut position = None;
         for (i, row) in rows.iter().enumerate() {
             if self.keys.contains_key(&destination(&row.source.output)?) {
@@ -223,7 +234,14 @@ impl Owner {
                 position = Some(i);
             }
         }
-        let payments = Payments::begin(&deposits, rows, directory, &self.wallet()?, position)?;
+        ensure!(deposits.blocks.len() == instructions.terms.ready() as usize);
+        let payments = Payments::begin(
+            deposits.deposits()?,
+            rows,
+            instructions,
+            &self.wallet()?,
+            position,
+        )?;
         self.round = Some(Round {
             payments,
             deposits,
@@ -257,10 +275,10 @@ impl Owner {
     }
 
     fn accept(&mut self, blocks: Vec<String>) -> Result<()> {
-        let confirmed = chain(blocks)?;
-        ensure!(confirmed.blocks.len() == PUBLISHED as usize);
-        let proposal = confirmed.proposed()?;
         let round = self.active()?;
+        let confirmed = Chain::from_blocks(Chain::decode(&blocks)?, round.deposits.terms)?;
+        ensure!(confirmed.blocks.len() == confirmed.terms.published() as usize);
+        let proposal = confirmed.proposed()?;
         let index = round.payments.contribution.context("no funding")?;
         ensure!(
             proposal.carriers.rows == round.payments.rows
@@ -293,18 +311,27 @@ impl Owner {
             Request::Release(id, route) => encode(&self.outbox.release(id, &route)?),
             Request::Restore(to) => encode(&self.key(to)?.script),
 
-            Request::Deposit(coin, to, change) => {
+            Request::Deposit(coin, to, change, plan, sats) => {
+                let terms = plan.terms()?;
+                if let Some(instructions) = &self.instructions {
+                    ensure!(
+                        instructions.terms == terms && instructions.deposit() == sats,
+                        "wrong funding terms"
+                    );
+                } else {
+                    ensure!(plan.refunds.contains(&sats), "unscheduled refund");
+                }
                 ensure!(
                     self.round.is_none()
                         && self.keys.contains_key(&to)
                         && self.keys.contains_key(&change)
                 );
                 ensure!(to != change && ![to, change].contains(&destination(&coin.output)?));
-                let request = encode(&(&coin, to, change, PRINCIPAL))?;
+                let request = encode(&(&coin, to, change, plan, sats))?;
                 let note = self.seed.reopen()?.remember("deposit", &request, || {
-                    Envelope::Deposit(self.wallet()?.deposit(PRINCIPAL)?).encode()
+                    Envelope::Deposit(self.wallet()?.deposit(sats)?).encode()
                 })?;
-                let outputs = deposit(&coin, &Envelope::decode(&note)?, to, change)?;
+                let outputs = deposit(terms, &coin, &Envelope::decode(&note)?, to, change)?;
                 let tx = self.key(destination(&coin.output)?)?.sign(&coin, outputs)?;
                 encode(&self.outbox.hold(tx)?)
             }
@@ -319,25 +346,36 @@ impl Owner {
                 let tx = key.sign(&coin, sweep(&coin, to)?)?;
                 encode(&self.outbox.hold(tx)?)
             }
-            Request::Register(address) => {
-                let invoice = Invoice::from_wallet(&self.wallet()?);
+            Request::Register(address, deposit) => {
+                let invoice = Invoice::from_wallet(&self.wallet()?, deposit);
                 mix::submit(&address, &packet(&invoice, INVOICE_PACKET)?)?;
                 encode(&())
             }
-            Request::Begin(blocks, rows, directory) => {
-                self.begin(chain(blocks)?, rows, directory)?;
+            Request::Load(directory, path, deposit) => {
+                ensure!(
+                    self.instructions.is_none() && self.round.is_none(),
+                    "already scheduled"
+                );
+                let instructions = Instructions::load(directory, &path, &self.wallet()?, deposit)?;
+                instructions.remember(&self.seed)?;
+                self.instructions = Some(instructions);
+                encode(&())
+            }
+            Request::Begin(blocks, rows) => {
+                self.begin(blocks, rows)?;
                 encode(&())
             }
             Request::Prove | Request::Close => {
                 let wallet = self.wallet()?;
                 let round = self.round.as_mut().context("no active round")?;
                 ensure!(self.pending.is_none(), "outstanding submission");
-                self.pending = Some(if matches!(request, Request::Close) {
-                    round.payments.close(&wallet, &self.seed, &self.store)?
+                if matches!(request, Request::Close) {
+                    self.pending = Some(round.payments.close(&wallet, &self.seed, &self.store)?);
+                    encode(&())
                 } else {
-                    round.payments.prove(&wallet, &self.seed)?
-                });
-                encode(&())
+                    self.pending = round.payments.prove(&wallet, &self.seed)?;
+                    encode(&self.pending.is_some())
+                }
             }
             Request::Submit(address) => {
                 let frame = self.pending.take().context("no prepared packet")?;
@@ -351,7 +389,7 @@ impl Owner {
             Request::Approve(raw) => {
                 let round = self.active()?;
                 ensure!(round.approved.is_none(), "already approved");
-                let parts = Partitions::new(raw)?;
+                let parts = Partitions::new(round.deposits.terms, raw)?;
                 round.payments.approve(&round.deposits, &parts)?;
                 round.approved = Some(parts);
                 encode(&())
@@ -385,7 +423,12 @@ impl Owner {
                 ensure!(self.round.is_none(), "reopen the wallet from its backup");
                 ensure!(self.pending.is_none(), "outstanding submission");
                 let withdrawal = LocalKey::restore(self.store.existing("withdrawal")?)?;
-                let coin = recover(&chain(blocks)?, &self.wallet()?, withdrawal.address())?;
+                let coin = recover(
+                    &Chain::confirmed(&blocks)?,
+                    &self.wallet()?,
+                    &self.seed,
+                    withdrawal.address(),
+                )?;
                 let cash = LocalKey::issue(&self.store, "collection", Purpose::Individual)?;
                 let tx = withdrawal.sign(&coin, sweep(&coin, cash.address())?)?;
                 // Keep the complete independent spend inside the wallet until delivery.
@@ -414,6 +457,7 @@ pub fn dispatch() -> Result<bool> {
         pending: None,
         keys: BTreeMap::new(),
         round: None,
+        instructions: None,
     };
     local::serve(|request| owner.process(request))?;
     Ok(true)

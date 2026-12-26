@@ -44,12 +44,31 @@ impl Invoice {
     }
 }
 
+/// A wallet samples its own amount inside the agreed inclusive range.
+/// An exact test amount can be supplied by making the endpoints equal.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AmountRange {
+    pub min_sats: u64,
+    pub max_sats: u64,
+}
+
+impl AmountRange {
+    pub fn check(self, available: u64) -> Result<()> {
+        ensure!(
+            0 < self.min_sats && self.min_sats <= self.max_sats && self.max_sats < available,
+            "payment range must leave positive change"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Intent {
-    /// Only the optional bitcoin withdrawal is public. The wallet chooses the
-    /// private payment locally, before constructing its proof.
+    /// The coordinator supplies a range. The wallet chooses the amount.
     Pay {
         to: Invoice,
+        range: AmountRange,
         withdrawal: Option<u64>,
     },
     /// Withdraw the entire local balance less the fee.
@@ -258,6 +277,23 @@ impl Account {
     }
 }
 
+pub(crate) fn collection(point: bitcoin::OutPoint, root: Hash, sats: u64) -> Result<Transaction> {
+    let out = TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(script(root)),
+    };
+    let mut tx = spending(point, vec![out]);
+    let amount = sats
+        .checked_sub(owner_fee(&tx))
+        .context("small withdrawal")?;
+    ensure!(
+        amount >= tx.output[0].script_pubkey.minimal_non_dust().to_sat(),
+        "collection below dust"
+    );
+    tx.output[0].value = Amount::from_sat(amount);
+    Ok(tx)
+}
+
 /// The control pipe carries an intent and a previous coin. All destinations,
 /// program identifiers, fees and signing bytes are chosen inside this wallet.
 fn fund(w: &Wallet, id: Hash, coin: Coin, action: Personal) -> Result<Transaction> {
@@ -277,18 +313,7 @@ fn fund(w: &Wallet, id: Hash, coin: Coin, action: Personal) -> Result<Transactio
         Personal::OpenSplit => genesis::<Split>(Images::pinned()?.split, &coin, &w.owner())?.0,
         Personal::Collect => {
             let root = w.payout(collected(&coin))?.root();
-            let out = TxOut {
-                value: Amount::ZERO,
-                script_pubkey: ScriptBuf::from_bytes(script(root)),
-            };
-            let mut tx = spending(coin.point, vec![out]);
-            let amount = coin
-                .sats()
-                .checked_sub(owner_fee(&tx))
-                .context("small withdrawal")?;
-            ensure!(amount >= tx.output[0].script_pubkey.minimal_non_dust().to_sat());
-            tx.output[0].value = Amount::from_sat(amount);
-            tx
+            collection(coin.point, root, coin.sats())?
         }
     };
     let fee = coin
@@ -316,15 +341,16 @@ fn authorize(w: &Wallet, task: Action) -> Result<Transaction> {
                 .and_then(|n| n.checked_sub(PROOF_FEE))
                 .context("insufficient payment balance")?;
             let (to, withdraw) = match intent {
-                Intent::Pay { to, withdrawal } => {
-                    // The middle half of this wallet's available range leaves
-                    // positive change and makes both pieces spendable in the demo.
+                Intent::Pay {
+                    to,
+                    range,
+                    withdrawal,
+                } => {
                     let budget = available
                         .checked_sub(withdrawal.unwrap_or(0))
                         .context("insufficient funds after withdrawal")?;
-                    let min = budget / 4;
-                    ensure!(min > PROOF_FEE, "payment too small");
-                    let amount = OsRng.gen_range(min..=budget - min);
+                    range.check(budget)?;
+                    let amount = OsRng.gen_range(range.min_sats..=range.max_sats);
                     (Some((to.address()?, amount)), withdrawal)
                 }
                 Intent::Close => (None, Some(available)),

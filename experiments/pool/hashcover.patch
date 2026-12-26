@@ -1,0 +1,159 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -84,6 +84,10 @@
+   script/script_error.cpp
+   uint256.cpp
+ )
++if(NOT EXISTS "${GLYPHTECK_POOL_LIBRARY}")
++  message(FATAL_ERROR "the experimental node needs the regtest pool verifier")
++endif()
++target_link_libraries(bitcoin_consensus PRIVATE "${GLYPHTECK_POOL_LIBRARY}")
+ target_link_libraries(bitcoin_consensus
+   PRIVATE
+     core_interface
+@@ -335,7 +339,7 @@
+     bitcoin_node
+     $<TARGET_NAME_IF_EXISTS:bitcoin_wallet>
+   )
+-  install_binary_component(bitcoind HAS_MANPAGE)
++  set_target_properties(bitcoind PROPERTIES OUTPUT_NAME glyphteck-pool-regtestd)
+ endif()
+ if(ENABLE_IPC AND BUILD_DAEMON)
+   add_executable(bitcoin-node
+diff --git a/src/bitcoind.cpp b/src/bitcoind.cpp
+--- a/src/bitcoind.cpp
++++ b/src/bitcoind.cpp
+@@ -125,6 +125,11 @@
+         return InitError(error->message, error->details);
+     }
+ 
++    if (args.GetChainType() != ChainType::REGTEST || args.GetBoolArg("-networkactive", true) ||
++        args.GetBoolArg("-listen", true)) {
++        return InitError(Untranslated("Experimental pool rules require disconnected regtest (-regtest -networkactive=0 -listen=0)"));
++    }
++
+     // Error out when loose non-argument tokens are encountered on command line
+     for (int i = 1; i < argc; i++) {
+         if (!IsSwitchChar(argv[i][0])) {
+diff --git a/src/clientversion.cpp b/src/clientversion.cpp
+--- a/src/clientversion.cpp
++++ b/src/clientversion.cpp
+@@ -19,7 +19,7 @@
+  * for both bitcoind and bitcoin-qt, to make it harder for attackers to
+  * target servers or GUI users specifically.
+  */
+-const std::string UA_NAME("Satoshi");
++const std::string UA_NAME("GlyphteckPool");
+ 
+ 
+ #include <bitcoin-build-info.h> // IWYU pragma: keep
+diff --git a/src/policy/policy.cpp b/src/policy/policy.cpp
+--- a/src/policy/policy.cpp
++++ b/src/policy/policy.cpp
+@@ -234,7 +234,8 @@
+         if (whichType == TxoutType::NONSTANDARD) {
+             state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs", strprintf("input %u script unknown", i));
+             return state;
+-        } else if (whichType == TxoutType::WITNESS_UNKNOWN) {
++        } else if (whichType == TxoutType::WITNESS_UNKNOWN &&
++                   !(prev.scriptPubKey.size() == 34 && prev.scriptPubKey[0] == OP_3 && prev.scriptPubKey[1] == 32)) {
+             // WITNESS_UNKNOWN failures are typically also caught with a policy
+             // flag in the script interpreter, but it can be helpful to catch
+             // this type of NONSTANDARD transaction earlier in transaction
+diff --git a/src/script/interpreter.cpp b/src/script/interpreter.cpp
+--- a/src/script/interpreter.cpp
++++ b/src/script/interpreter.cpp
+@@ -14,6 +14,7 @@
+ #include <script/script.h>
+ #include <serialize.h>
+ #include <span.h>
++#include <streams.h>
+ #include <tinyformat.h>
+ #include <uint256.h>
+ 
+@@ -23,6 +24,8 @@
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
++
++extern "C" bool glyphteck_verify_pool(const unsigned char* program, int64_t amount, const unsigned char* tx, size_t size);
+ 
+ typedef std::vector<unsigned char> valtype;
+ 
+@@ -1843,6 +1846,15 @@
+     }
+     if (!VerifySchnorrSignature(sig, pubkey, sighash)) return set_error(serror, SCRIPT_ERR_SCHNORR_SIG);
+     return true;
++}
++
++template <class T>
++bool GenericTransactionSignatureChecker<T>::CheckPool(std::span<const unsigned char> program) const
++{
++    if (nIn != 0 || program.size() != 32 || !MoneyRange(amount)) return false;
++    DataStream serialized;
++    serialized << TX_WITH_WITNESS(*txTo);
++    return glyphteck_verify_pool(program.data(), amount, reinterpret_cast<const unsigned char*>(serialized.data()), serialized.size());
+ }
+ 
+ template <class T>
+@@ -2188,6 +2200,9 @@
+             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION);
+         }
+         return set_success(serror);
++    } else if (witversion == 3 && program.size() == 32 && !is_p2sh) {
++        if (!checker.CheckPool(program)) return set_error(serror, SCRIPT_ERR_POOL);
++        return set_success(serror);
+     } else if (!is_p2sh && CScript::IsPayToAnchor(witversion, program)) {
+         return true;
+     } else {
+diff --git a/src/script/interpreter.h b/src/script/interpreter.h
+--- a/src/script/interpreter.h
++++ b/src/script/interpreter.h
+@@ -308,6 +308,7 @@
+         return false;
+     }
+ 
++    virtual bool CheckPool(std::span<const unsigned char>) const { return false; }
+     virtual bool CheckLockTime(const CScriptNum& nLockTime) const
+     {
+          return false;
+@@ -356,6 +357,7 @@
+     bool CheckECDSASignature(const std::vector<unsigned char>& scriptSig, const std::vector<unsigned char>& vchPubKey, const CScript& scriptCode, SigVersion sigversion) const override;
+     bool CheckSchnorrSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
+     bool CheckShrincsSignature(std::span<const unsigned char> sig, std::span<const unsigned char> pubkey, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* serror = nullptr) const override;
++    bool CheckPool(std::span<const unsigned char> program) const override;
+     bool CheckLockTime(const CScriptNum& nLockTime) const override;
+     bool CheckSequence(const CScriptNum& nSequence) const override;
+ };
+@@ -386,6 +388,7 @@
+         return m_checker.CheckShrincsSignature(sig, pubkey, sigversion, execdata, serror);
+     }
+ 
++    bool CheckPool(std::span<const unsigned char> program) const override { return m_checker.CheckPool(program); }
+     bool CheckLockTime(const CScriptNum& nLockTime) const override
+     {
+         return m_checker.CheckLockTime(nLockTime);
+diff --git a/src/script/script_error.cpp b/src/script/script_error.cpp
+--- a/src/script/script_error.cpp
++++ b/src/script/script_error.cpp
+@@ -121,6 +121,8 @@
+             return "OP_IF/NOTIF argument must be minimal in tapscript";
+         case SCRIPT_ERR_TAPSCRIPT_EMPTY_PUBKEY:
+             return "Empty public key in tapscript";
++        case SCRIPT_ERR_POOL:
++            return "Invalid shielded pool transition";
+         case SCRIPT_ERR_P2MR_CONTROL_BIT:
+             return "The lowest bit of the first byte of a P2MR control block must be set";
+         case SCRIPT_ERR_OP_CODESEPARATOR:
+diff --git a/src/script/script_error.h b/src/script/script_error.h
+--- a/src/script/script_error.h
++++ b/src/script/script_error.h
+@@ -89,6 +89,7 @@
+ 
+     /* Pay-to-Merkle-Root */
+     SCRIPT_ERR_P2MR_CONTROL_BIT,
++    SCRIPT_ERR_POOL,
+ 
+     /* Constant scriptCode */
+     SCRIPT_ERR_OP_CODESEPARATOR,

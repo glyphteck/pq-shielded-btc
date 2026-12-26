@@ -1,10 +1,11 @@
 //! A bounded round of shielded notes, settled once on ordinary Bitcoin Core.
 use crate::{
-    chain::{BASE, Chain, READY, Receipt, SETTLED, SOURCES, tip},
+    chain::{Chain, Receipt},
     joint,
     participant::{Agent, Key},
+    plan::{Plan, Terms},
     pqsb::{Destination, Purpose, destination, fee},
-    settlement::{EXITS, PARTICIPANTS, PRINCIPAL, Row},
+    settlement::Row,
 };
 use anyhow::{Context, Result, ensure};
 use bitcoin::{Address, Network, ScriptBuf, Transaction};
@@ -32,12 +33,13 @@ impl StockRound {
     /// Check the exact blocks on a fresh stock node, then return the public
     /// payment data and balances that a separate reader can reconcile.
     pub fn replay(&self) -> Result<Receipt> {
+        let terms = Terms::from_blocks(&Chain::decode(&self.blocks)?)?;
         ensure!(
-            self.blocks.len() == tip() as usize,
+            self.blocks.len() == terms.tip() as usize,
             "unexpected block count"
         );
         let node = RegtestNode::import(Engine::Stock, &self.blocks)?;
-        let chain = Chain::read(&node)?;
+        let chain = Chain::read(&node, terms)?;
         ensure!(chain.blocks == self.blocks, "unexpected branch");
         let receipt = chain.verify(&node, &self.unspent_scripts)?;
         node.stop()?;
@@ -136,12 +138,20 @@ impl Account {
     }
 }
 
-fn fund(catalog: &mut Catalog, senders: &mut [Account]) -> Result<(RegtestNode, Vec<Key>)> {
-    let mut initial = vec![];
-    let mut cancelled = Account::new(catalog.store, "cancel")?;
-    for wallet in senders.iter().chain([&cancelled]) {
-        initial.push(catalog.issue(&wallet.agent)?);
-    }
+fn fund(
+    catalog: &mut Catalog,
+    senders: &mut [Account],
+    plan: &Plan,
+) -> Result<(RegtestNode, Vec<Key>)> {
+    let terms = plan.terms()?;
+    let mut cancelled = (0..terms.refunds)
+        .map(|i| Account::new(catalog.store, &format!("refund-{i}")))
+        .collect::<Result<Vec<_>>>()?;
+    let initial = senders
+        .iter()
+        .chain(&cancelled)
+        .map(|wallet| catalog.issue(&wallet.agent))
+        .collect::<Result<Vec<_>>>()?;
     let addresses = initial
         .iter()
         .map(|key| Address::p2wsh(&key.script, Network::Regtest))
@@ -149,94 +159,104 @@ fn fund(catalog: &mut Catalog, senders: &mut [Account]) -> Result<(RegtestNode, 
     let node = RegtestNode::matured(Engine::Stock, catalog.store, &addresses)?;
     let mut owners = vec![];
     let mut deposits = vec![];
-    for (i, (key, wallet)) in initial
+    let amounts = plan.wallets[..terms.funders]
+        .iter()
+        .map(|w| w.deposit_sats)
+        .chain(plan.refunds.iter().copied());
+    for (i, ((key, wallet), sats)) in initial
         .into_iter()
-        .zip(senders.iter_mut().chain([&mut cancelled]))
+        .zip(senders.iter_mut().chain(&mut cancelled))
+        .zip(amounts)
         .enumerate()
     {
         let coin = Coin::at(&node.block(i as u32 + 1)?.txdata[0], 0)?;
         let owner = catalog.issue(&wallet.agent)?;
-        println!("signing deposit {}/{}", i + 1, SOURCES);
-        deposits.push(key.deposit(coin, owner.address(), wallet.change(catalog)?)?);
+        println!("signing deposit {}/{}", i + 1, terms.sources());
+        deposits.push(key.deposit(coin, owner.address(), wallet.change(catalog)?, plan, sats)?);
         owners.push(owner);
     }
     for (i, tx) in relay::deliver(deposits)?.iter().enumerate() {
-        node.broadcast_and_mine(tx, BASE + 1 + i as u32, fee(&tx.output))?;
+        node.broadcast_and_mine(tx, terms.base() + 1 + i as u32, fee(&tx.output))?;
     }
-    let coin = Coin::at(&node.block(READY - 1)?.txdata[1], 0)?;
-    let owner = owners.pop().context("missing cancellable deposit")?;
-    let to = cancelled.change(catalog)?;
-    println!("all deposits confirmed, signing independent cancellation");
-    let signed = owner.sweep(coin.clone(), to)?.id;
-    // The original wallet exits after signing but before broadcast. Resume
-    // using only the device record, public coin and original destination.
-    drop(cancelled);
-    let mut cancelled = Account::resume(catalog, "cancel", 4)?;
-    let [_funding, deposit, change, refund]: [Key; 4] = std::mem::take(&mut cancelled.invoices)
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("missing cancellation keys"))?;
-    ensure!(refund.address() == to);
-    cancelled.cash = vec![change, refund];
-    let cancel = deposit.sweep(coin.clone(), to)?.deliver()?;
-    ensure!(
-        signed == cancel.compute_wtxid(),
-        "different signed cancellation after restart"
-    );
-    node.broadcast_and_mine(&cancel, READY, fee(&cancel.output))?;
-    ensure!(
-        !node.unspent(&coin)? && node.unspent(&Coin::at(&cancel, 0)?)?,
-        "missing refund"
-    );
-    let returned = cancelled.cash_balance(&Chain::read(&node)?)?;
-    println!(
-        "independent cancellation confirmed, {returned} sats recovered including funding change"
-    );
+    for (i, (owner, mut wallet)) in owners.drain(terms.funders..).zip(cancelled).enumerate() {
+        let height = terms.base() + 1 + (terms.funders + i) as u32;
+        let coin = Coin::at(&node.block(height)?.txdata[1], 0)?;
+        let to = wallet.change(catalog)?;
+        let signed = owner.sweep(coin.clone(), to)?.id;
+        // Exit before broadcast. Only the durable one-time decision may
+        // authorize the identical refund when the wallet returns.
+        drop(wallet);
+        let mut restored = Account::resume(catalog, &format!("refund-{i}"), 4)?;
+        let [_funding, deposit, change, refund]: [Key; 4] = std::mem::take(&mut restored.invoices)
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("missing cancellation keys"))?;
+        ensure!(refund.address() == to);
+        restored.cash = vec![change, refund];
+        let cancel = deposit.sweep(coin.clone(), to)?.deliver()?;
+        ensure!(
+            signed == cancel.compute_wtxid(),
+            "different signed cancellation after restart"
+        );
+        node.broadcast_and_mine(
+            &cancel,
+            terms.base() + 1 + (terms.sources() + i) as u32,
+            fee(&cancel.output),
+        )?;
+        ensure!(
+            !node.unspent(&coin)? && node.unspent(&Coin::at(&cancel, 0)?)?,
+            "missing refund"
+        );
+        let returned = restored.cash_balance(&Chain::read(&node, terms)?)?;
+        println!(
+            "independent cancellation confirmed, {returned} sats recovered including funding change"
+        );
+    }
     Ok((node, owners))
 }
 
-fn role(i: usize) -> String {
-    if i < PARTICIPANTS {
-        format!("funder-{i}")
-    } else {
-        format!("receiver-{}", i - PARTICIPANTS)
-    }
-}
-
-fn settle(catalog: &mut Catalog) -> Result<RegtestNode> {
-    let mut senders = (0..PARTICIPANTS)
-        .map(|i| Account::new(catalog.store, &role(i)))
+fn settle(catalog: &mut Catalog, plan: &Plan, directory: &Path) -> Result<RegtestNode> {
+    let terms = plan.terms()?;
+    let mut accounts = (0..terms.exits)
+        .map(|i| Account::new(catalog.store, &format!("wallet-{i}")))
         .collect::<Result<Vec<_>>>()?;
-    let (node, owners) = fund(catalog, &mut senders)?;
-    let chain = Chain::read(&node)?;
+    let agents = accounts.iter().map(|w| w.agent.clone()).collect::<Vec<_>>();
+    joint::register(plan, directory, &agents)?;
+    let senders = &mut accounts[..terms.funders];
+    let (node, owners) = fund(catalog, senders, plan)?;
+    let chain = Chain::read(&node, terms)?;
     let state = chain.deposits()?;
     let publisher = Agent::start(catalog.store, "publisher")?;
     let mut funders = vec![];
     for (owner, source) in owners.into_iter().zip(state.coins) {
         ensure!(destination(&source.output)? == owner.address());
         let agent = owner.agent;
-        let reserve = catalog.create(&agent, Purpose::Joint)?.address();
-        let mut transit = || Ok::<_, anyhow::Error>(catalog.issue(&agent)?.address());
         let row = Row {
             source,
-            reserve,
-            transit: [transit()?, transit()?, transit()?],
+            reserve: catalog.create(&agent, Purpose::Joint)?.address(),
+            transit: (1..terms.parts)
+                .map(|_| Ok(catalog.issue(&agent)?.address()))
+                .collect::<Result<_>>()?,
             service: catalog.issue(&publisher)?.address(),
         };
         funders.push((row, agent));
     }
-    let receivers = (PARTICIPANTS..EXITS)
-        .map(|i| Agent::start(catalog.store, &role(i)))
-        .collect::<Result<Vec<_>>>()?;
-    joint::clear(catalog.store, &node, &chain, funders, &receivers)?;
-    for sender in &senders {
+    joint::clear(
+        catalog.store,
+        &node,
+        &chain,
+        funders,
+        &agents[terms.funders..],
+        plan,
+    )?;
+    for sender in senders {
         sender.cash_balance(&chain)?;
     }
     Ok(node)
 }
 
-fn detach_settlement(node: &RegtestNode) -> Result<()> {
-    node.check_rollback(SETTLED, |short| {
-        let chain = Chain::read(short)?;
+fn detach_settlement(node: &RegtestNode, terms: Terms) -> Result<()> {
+    node.check_rollback(terms.settled(), |short| {
+        let chain = Chain::read(short, terms)?;
         let pending = chain.proposed()?;
         ensure!(
             chain.settled().is_err(),
@@ -249,20 +269,19 @@ fn detach_settlement(node: &RegtestNode) -> Result<()> {
     })
 }
 
-fn collect(node: &RegtestNode, catalog: &mut Catalog) -> Result<()> {
-    let chain = Chain::read(node)?;
+fn collect(node: &RegtestNode, catalog: &mut Catalog, terms: Terms) -> Result<()> {
+    let chain = Chain::read(node, terms)?;
     let paid = chain.settled()?;
     let mut withdrawals = BTreeMap::new();
-    // Restore the two non-funders first. Both finish signing independently
-    // before any funder or the publisher comes back online.
-    let mut wallets = Vec::with_capacity(EXITS);
-    for i in (PARTICIPANTS..EXITS).chain(0..PARTICIPANTS) {
+    // A recipient can collect before any funder or publisher returns.
+    let mut wallets = Vec::with_capacity(terms.exits);
+    for i in (terms.funders..terms.exits).chain(0..terms.funders) {
         println!(
             "reopening withdrawal wallet {}/{}",
             wallets.len() + 1,
-            EXITS
+            terms.exits
         );
-        let wallet = Agent::resume(catalog.store, &role(i))?;
+        let wallet = Agent::resume(catalog.store, &format!("wallet-{i}"))?;
         wallet.redeem(&chain)?;
         wallets.push(wallet);
     }
@@ -288,9 +307,7 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog) -> Result<()> {
         );
     }
     drop(wallets);
-    println!(
-        "six wallets recovered two notes each, including both encrypted attachments for each new recipient"
-    );
+    println!("all wallets recovered their claimed notes and attachments");
     for payout in &paid.settlement.payouts {
         let tx = withdrawals
             .remove(&payout.point)
@@ -299,8 +316,8 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog) -> Result<()> {
         ensure!(node.unspent(&Coin::at(&tx, 0)?)?);
     }
     ensure!(withdrawals.is_empty());
-    println!("all six withdrawals collected before publisher restart");
-    let publisher = Account::resume(catalog, "publisher", PARTICIPANTS)?;
+    println!("all withdrawals collected before publisher restart");
+    let publisher = Account::resume(catalog, "publisher", terms.funders)?;
     let mut keys = publisher
         .invoices
         .into_iter()
@@ -308,7 +325,7 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog) -> Result<()> {
         .collect::<BTreeMap<_, _>>();
     let mut fees = vec![];
     for (i, coin) in paid.publisher.into_iter().enumerate() {
-        println!("signing publisher collection {}/{}", i + 1, PARTICIPANTS);
+        println!("signing publisher collection {}/{}", i + 1, terms.funders);
         let key = keys
             .remove(&destination(&coin.output)?)
             .context("publisher key missing")?;
@@ -323,29 +340,39 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog) -> Result<()> {
 
 /// Generate and verify one complete round. Keys remain local. Successful
 /// creation saves only the public transcript and live script evidence.
-pub fn create(store: &Store) -> Result<StockRound> {
+pub fn create(store: &Store, directory: impl AsRef<Path>) -> Result<StockRound> {
+    let directory = directory.as_ref().canonicalize()?;
+    let plan = Plan::read(&directory)?;
+    let terms = plan.terms()?;
+    store.remember(
+        "plan",
+        &glyphteck_delivery::local::encode(&plan)?,
+        || Ok(()),
+    )?;
     let start = Instant::now();
     let mut catalog = Catalog {
         issued: BTreeMap::new(),
         store,
     };
-    let node = settle(&mut catalog)?;
-    detach_settlement(&node)?;
-    let blocks = node.blocks(SETTLED)?;
+    let node = settle(&mut catalog, &plan, &directory)?;
+    detach_settlement(&node, terms)?;
+    let blocks = node.blocks(terms.settled())?;
     node.stop()?;
     let node = RegtestNode::import(Engine::Stock, &blocks)?;
-    collect(&node, &mut catalog)?;
-    node.check_rollback(READY + 1, |short| {
-        let chain = Chain::read(short)?;
+    collect(&node, &mut catalog, terms)?;
+    node.check_rollback(terms.ready() + 1, |short| {
+        let chain = Chain::read(short, terms)?;
         ensure!(chain.proposed().is_err() && chain.settled().is_err());
         let opening = chain.deposits()?;
-        ensure!(opening.ledger.balance() == PRINCIPAL * PARTICIPANTS as u64);
+        ensure!(
+            opening.ledger.balance() == plan.wallets.iter().map(|w| w.deposit_sats).sum::<u64>()
+        );
         for coin in opening.coins {
             ensure!(short.unspent(&coin)?, "missing deposit");
         }
         Ok(())
     })?;
-    let chain = Chain::read(&node)?;
+    let chain = Chain::read(&node, terms)?;
     let unspent_scripts = catalog.unspent(&chain)?;
     chain.verify(&node, &unspent_scripts)?;
     node.stop()?;

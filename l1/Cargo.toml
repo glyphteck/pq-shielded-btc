@@ -1,0 +1,40 @@
+[workspace]
+members = ["effects"]
+default-members = ["."]
+resolver = "3"
+
+[package]
+name = "glyphteck-bitcoin"
+version = "0.1.0"
+edition = "2021"
+description = "Bitcoin L1 wallet, transaction builder, inscriptions and recoverable local signing"
+repository = "https://github.com/glyphteck/pq-shielded-btc"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bip32 = { version = "=0.6.0", default-features = false, features = ["secp256k1"] }
+bip39 = { version = "=2.2.2", features = ["zeroize"] }
+bitcoin = "0.32.8"
+chacha20poly1305 = "=0.10.1"
+form_urlencoded = "=1.2.3"
+getrandom = { version = "=0.2.17", features = ["js"] }
+glyphteck-effects = { path = "effects" }
+hkdf = "=0.12.4"
+k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_bytes = "=0.11.19"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+sha2 = "=0.10.9"
+zeroize = "=1.9.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { version = "=0.3.105", default-features = false }
+serde-wasm-bindgen = "=0.6.5"
+wasm-bindgen = "=0.2.128"
+
+[profile.release]
+overflow-checks = true

@@ -1,39 +1,31 @@
-//! Public accounting for the fixed regtest transcript. No wallet or signer access.
+//! Public accounting for a regtest round. No wallet or signer access.
 use crate::{
-    clearing::{Settlement, TRANSFERS, Transcript},
+    clearing::{Settlement, Transcript},
     ledger::{Envelope, Ledger, VerifierSchedule},
-    pqsb::{Destination, LockSet, destination, verify_inputs},
+    plan::{SUBSIDY, Terms},
+    pqsb::{Destination, LockSet, Purpose, destination, verify_inputs},
     settlement::{
-        EXITS, FRAGMENTS, PARTICIPANTS, Publication as Carriers, SERVICE, distribution,
-        read_deposit, read_publication, read_sweep,
+        Publication as Carriers, SERVICE, distribution, read_deposit, read_publication, read_sweep,
     },
     single::SingleVerifier,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bitcoin::{
-    Block, BlockHash, OutPoint, Transaction, blockdata::constants::COINBASE_MATURITY,
-    consensus::encode::serialize_hex,
+    Block, BlockHash, OutPoint, Transaction,
+    consensus::{deserialize, encode::serialize_hex},
 };
 use glyphteck_regtest::{Coin, Publication, RegtestNode};
 use std::collections::{BTreeMap, HashSet};
 
 // Fixed application software, independent of the publisher and the fixture.
+pub(crate) const AGG_WIDTH: usize = 4;
 pub(crate) const VERIFIER: &[u8] = include_bytes!("../fixtures/agg4.verifier");
 
 pub(crate) fn schedule() -> Result<VerifierSchedule> {
     let mut schedule = VerifierSchedule::new();
     schedule.register_single(SingleVerifier::Sha256V2, 0, None)?;
-    schedule.register_agg(PARTICIPANTS, VERIFIER.to_vec(), 0, None)?;
+    schedule.register_agg(AGG_WIDTH, VERIFIER.to_vec(), 0, None)?;
     Ok(schedule)
-}
-
-pub(crate) const SOURCES: usize = PARTICIPANTS + 1;
-pub(crate) const BASE: u32 = COINBASE_MATURITY + SOURCES as u32;
-pub(crate) const READY: u32 = BASE + SOURCES as u32 + 1;
-pub(crate) const PUBLISHED: u32 = READY + FRAGMENTS as u32;
-pub(crate) const SETTLED: u32 = PUBLISHED + 1;
-pub(crate) const fn tip() -> u32 {
-    SETTLED + EXITS as u32 + PARTICIPANTS as u32
 }
 
 /// Public results for a complete round. No wallet or private opening is needed.
@@ -62,6 +54,7 @@ pub struct Receipt {
 }
 
 pub(crate) struct Chain {
+    pub terms: Terms,
     funding: Vec<Coin>,
     txs: Vec<Transaction>,
     pub live: BTreeMap<Destination, Coin>,
@@ -70,14 +63,29 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
-    pub fn read(node: &RegtestNode) -> Result<Self> {
+    pub fn decode(blocks: &[String]) -> Result<Vec<Block>> {
+        blocks
+            .iter()
+            .map(|b| Ok(deserialize(&hex::decode(b)?)?))
+            .collect()
+    }
+
+    pub fn confirmed(blocks: &[String]) -> Result<Self> {
+        let raw = Self::decode(blocks)?;
+        let terms = Terms::from_blocks(&raw)?;
+        Self::from_blocks(raw, terms)
+    }
+
+    pub fn read(node: &RegtestNode, terms: Terms) -> Result<Self> {
         let blocks = (1..=node.height()?)
             .map(|h| node.block(h))
             .collect::<Result<Vec<_>>>()?;
-        Self::from_blocks(blocks)
+        Self::from_blocks(blocks, terms)
     }
-    pub fn from_blocks(blocks: Vec<Block>) -> Result<Self> {
+    pub fn from_blocks(blocks: Vec<Block>, terms: Terms) -> Result<Self> {
+        ensure!(blocks.len() <= terms.tip() as usize, "excess blocks");
         let mut chain = Self {
+            terms,
             funding: vec![],
             txs: vec![],
             live: BTreeMap::new(),
@@ -95,14 +103,14 @@ impl Chain {
 
     fn add(&mut self, height: u32, mut block: Block) -> Result<()> {
         ensure!(
-            block.txdata.len() == if height <= BASE { 1 } else { 2 },
+            block.txdata.len() == if height <= self.terms.base() { 1 } else { 2 },
             "unexpected transactions at {height}"
         );
         let cb = &block.txdata[0];
         ensure!(cb.is_coinbase(), "missing coinbase");
-        if height <= SOURCES as u32 {
+        if height <= self.terms.sources() as u32 {
             let coin = Coin::at(cb, 0)?;
-            ensure!(coin.sats() == 5_000_000_000, "wrong regtest subsidy");
+            ensure!(coin.sats() == SUBSIDY, "wrong regtest subsidy");
             destination(&coin.output)?;
             self.funding.push(coin);
         } else {
@@ -120,7 +128,7 @@ impl Chain {
                 .all(|o| o.script_pubkey.is_op_return()),
             "unexpected coinbase recipient"
         );
-        if height > BASE {
+        if height > self.terms.base() {
             self.txs
                 .push(block.txdata.pop().context("missing payment")?);
         }
@@ -139,7 +147,7 @@ impl Chain {
             );
             available.insert(coin.point, coin.clone());
         }
-        for tx in &self.txs {
+        for (index, tx) in self.txs.iter().enumerate() {
             let sources = tx
                 .input
                 .iter()
@@ -149,7 +157,13 @@ impl Chain {
                         .context("unknown or already spent coin")
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.fees.push(verify_inputs(&sources, tx, &tx.output)?);
+            let purpose = if self.terms.base() + 1 + index as u32 == self.terms.settled() {
+                Purpose::Joint
+            } else {
+                Purpose::Individual
+            };
+            self.fees
+                .push(verify_inputs(&sources, tx, &tx.output, purpose)?);
             for (i, output) in tx.output.iter().enumerate() {
                 if output.script_pubkey.is_op_return() {
                     continue;
@@ -190,15 +204,21 @@ impl Chain {
     }
 
     pub fn deposits(&self) -> Result<Opening> {
-        ensure!(self.txs.len() > SOURCES, "incomplete deposits");
+        ensure!(
+            self.blocks.len() >= self.terms.ready() as usize,
+            "incomplete deposits"
+        );
         let mut deposits = vec![];
         let mut coins = vec![];
         for (i, source) in self.funding.iter().enumerate() {
             let tx = &self.txs[i];
-            let deposit = read_deposit(source, tx)?;
+            let deposit = read_deposit(self.terms, source, tx)?;
             let coin = Coin::at(tx, 0)?;
-            if i == PARTICIPANTS {
-                read_sweep(&coin, &self.txs[SOURCES])?;
+            if i >= self.terms.funders {
+                read_sweep(
+                    &coin,
+                    &self.txs[self.terms.sources() + i - self.terms.funders],
+                )?;
             } else {
                 coins.push(coin);
                 deposits.push(deposit);
@@ -210,22 +230,25 @@ impl Chain {
         };
         let mut ledger = Ledger::open(coins[0].point, first, schedule()?)?;
         for (i, e) in deposits.enumerate() {
-            ledger.apply_at(BASE + 2 + i as u32, &e)?;
+            ledger.apply_at(self.terms.base() + 2 + i as u32, &e)?;
         }
         Ok(Opening { ledger, coins })
     }
 
     /// A complete publication says what to pay. Until there is a matching
-    /// joint transaction, the four inputs still belong to the funders.
+    /// joint transaction, the reserve inputs still belong to the funders.
     pub fn proposed(&self) -> Result<Proposal> {
         let Opening { mut ledger, coins } = self.deposits()?;
         let txs = self
             .txs
-            .get((READY - BASE) as usize..(PUBLISHED - BASE) as usize)
+            .get(
+                (self.terms.ready() - self.terms.base()) as usize
+                    ..(self.terms.published() - self.terms.base()) as usize,
+            )
             .context("missing proof carriers")?;
-        let carriers = read_publication(&coins, txs)?;
+        let carriers = read_publication(self.terms, &coins, txs)?;
         let transcript = Transcript::read(&carriers.parts)?;
-        let payees = transcript.apply(&mut ledger, &carriers.rows)?;
+        let payees = transcript.apply(self.terms, &mut ledger, &carriers.rows)?;
         let outputs = distribution(&carriers.parts, &carriers.coins, &payees)?;
         Ok(Proposal {
             ledger,
@@ -236,7 +259,7 @@ impl Chain {
     }
 
     pub fn settled(&self) -> Result<Paid> {
-        let end = (SETTLED - BASE) as usize;
+        let end = (self.terms.settled() - self.terms.base()) as usize;
         ensure!(self.txs.len() >= end, "joint settlement is still pending");
         let Proposal {
             ledger,
@@ -245,15 +268,15 @@ impl Chain {
             outputs,
         } = self.proposed()?;
         let tx = &self.txs[end - 1];
-        verify_inputs(&carriers.coins, tx, &outputs)?;
-        let payouts = (0..EXITS)
+        verify_inputs(&carriers.coins, tx, &outputs, Purpose::Joint)?;
+        let payouts = (0..self.terms.exits)
             .map(|i| Coin::at(tx, i))
             .collect::<Result<Vec<_>>>()?;
-        let start = (READY - BASE) as usize;
+        let start = (self.terms.ready() - self.terms.base()) as usize;
         let (envelope_bytes, proof_bytes) = transcript.size()?;
         let settlement = Settlement {
-            height: SETTLED,
-            transfers: TRANSFERS,
+            height: self.terms.settled(),
+            transfers: transcript.transfers()?,
             transcript_bytes: carriers.parts.bytes().len(),
             envelope_bytes,
             proof_bytes,
@@ -263,7 +286,7 @@ impl Chain {
             payouts,
         };
         ensure!(
-            settlement.publisher_sats == SERVICE * PARTICIPANTS as u64,
+            settlement.publisher_sats == SERVICE * self.terms.funders as u64,
             "publisher amount"
         );
         Ok(Paid {
@@ -276,7 +299,10 @@ impl Chain {
     }
 
     pub fn verify(&self, node: &RegtestNode, scripts: &[String]) -> Result<Receipt> {
-        ensure!(self.blocks.len() == tip() as usize, "incomplete chain");
+        ensure!(
+            self.blocks.len() == self.terms.tip() as usize,
+            "incomplete chain"
+        );
         self.verify_scripts(scripts)?;
         let Paid {
             ledger,
@@ -285,7 +311,8 @@ impl Chain {
             reserves,
             ..
         } = self.settled()?;
-        let (sweeps, fees) = self.txs[(SETTLED - BASE) as usize..].split_at(EXITS);
+        let (sweeps, fees) = self.txs[(self.terms.settled() - self.terms.base()) as usize..]
+            .split_at(self.terms.exits);
         for (coin, tx) in settlement.payouts.iter().zip(sweeps) {
             read_sweep(coin, tx)?;
         }
@@ -313,12 +340,12 @@ impl Chain {
                 .last()
                 .is_some_and(|o| o.script_pubkey.is_op_return())
             {
-                let height = BASE + 1 + u32::try_from(i)?;
+                let height = self.terms.base() + 1 + u32::try_from(i)?;
                 publications.push(Publication::from_last_output(height, tx)?);
             }
         }
         Ok(Receipt {
-            tip: node.block(tip())?.block_hash(),
+            tip: node.block(self.terms.tip())?.block_hash(),
             note_root: ledger.tree().root(),
             commitments: ledger.tree().len(),
             backing_sats: ledger.balance(),

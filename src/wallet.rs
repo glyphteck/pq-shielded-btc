@@ -9,7 +9,7 @@ use crate::{
         ASSET, Digest, InputNote, OutputNote, TREE_DEPTH, commitment, commitment_from_hidden,
         hidden_owner, merkle_step, nullifier, owner,
     },
-    single::{PROVER_ENTROPY_BYTES, SingleVerifier, prove_single, prove_single_multi},
+    single::{PROVER_ENTROPY_BYTES, SingleVerifier, prove_single_multi},
 };
 use anyhow::{Context, Result, ensure};
 use hkdf::Hkdf;
@@ -30,6 +30,37 @@ pub struct Delivery<'a> {
 pub struct Inbox {
     pub notes: Vec<InputNote>,
     pub data: Vec<DecryptedData>,
+}
+
+impl Inbox {
+    pub fn balance(&self) -> Result<u64> {
+        self.notes.iter().try_fold(0u64, |sum, note| {
+            sum.checked_add(note.value).context("balance overflow")
+        })
+    }
+
+    // Prefer one note leaving change. A single proof can combine a second
+    // input when no individual note covers the payment.
+    fn select(mut self, amount: u64, max_inputs: usize) -> Result<Vec<InputNote>> {
+        self.notes.sort_by_key(|n| n.value);
+        if let Some(i) = self.notes.iter().position(|n| n.value > amount) {
+            return Ok(vec![self.notes.remove(i)]);
+        }
+        ensure!(
+            max_inputs == 2 && self.notes.len() >= 2,
+            "payment needs a funded note and positive change"
+        );
+        let inputs = self.notes.split_off(self.notes.len() - 2);
+        ensure!(
+            inputs[0]
+                .value
+                .checked_add(inputs[1].value)
+                .context("input overflow")?
+                > amount,
+            "payment exceeds two notes or leaves no change"
+        );
+        Ok(inputs)
+    }
 }
 
 /// The note seed recovers memo keys and spend witnesses. Each bitcoin
@@ -101,17 +132,17 @@ impl Wallet {
         self.read_notes(ledger, |nf| !ledger.is_spent(nf))
     }
 
-    /// Recover exactly the two notes behind this wallet's confirmed withdrawal,
-    /// without counting either one as a current balance.
+    /// Recover the notes consumed by this wallet's confirmed withdrawal without
+    /// counting them toward its current balance.
     pub(crate) fn redeemed(&self, ledger: &Ledger, spend: &SpendBody) -> Result<Inbox> {
-        let second = spend.second_nullifier.context("missing second marker")?;
-        let notes = self.read_notes(ledger, |nf| *nf == spend.nullifier || *nf == second)?;
+        let notes = self.read_notes(ledger, |nf| {
+            *nf == spend.nullifier || Some(*nf) == spend.second_nullifier
+        })?;
         ensure!(
-            notes.notes.len() == 2
-                && notes.notes.iter().map(|n| n.value).sum::<u64>()
-                    == spend.payout.context("missing withdrawal")?.sats
+            notes.notes.len() == 1 + usize::from(spend.second_nullifier.is_some())
+                && notes.balance()? == spend.payout.context("missing withdrawal")?.sats
                 && ledger.is_spent(&spend.nullifier)
-                && ledger.is_spent(&second),
+                && spend.second_nullifier.is_none_or(|nf| ledger.is_spent(&nf)),
             "withdrawal does not match recovered notes"
         );
         Ok(notes)
@@ -198,7 +229,9 @@ impl Wallet {
         pay_sats: u64,
         fee: u64,
     ) -> Result<(SpendBody, LocalSpendProof)> {
-        self.prove_transfer_from(ledger, &self.one(ledger)?, to, pay_sats, fee)
+        let total = pay_sats.checked_add(fee).context("payment overflow")?;
+        let selected = self.scan(ledger)?.select(total, 1)?;
+        self.prove_transfer_from(ledger, &selected[0], to, pay_sats, fee)
     }
 
     /// Spend one selected, unspent note from a scan of the current ledger.
@@ -318,68 +351,37 @@ impl Wallet {
             .checked_sub(payout.sats)
             .and_then(|v| v.checked_sub(fee))
             .context("insufficient balance for single withdrawal")?;
-        let own = self.owner();
-        let cm_in = commitment(input.value, ASSET, &own, &input.blinding)?;
-        let nf = nullifier(&cm_in, &input.sk);
-
         let mut outputs = Vec::new();
-        let mut sealed = Vec::new();
         if change > 0 {
-            let (o, s) = self.build_output(None, change)?;
-            outputs.push(o);
-            sealed.push(s);
+            outputs.push(self.build_output(None, change)?);
         }
-        let body = SpendBody {
-            anchor: ledger.tree().len(),
-            nullifier: nf,
-            second_nullifier: None,
-            fee,
-            payout: Some(payout),
-            notes: sealed,
-        };
-        let root = ledger.tree().root();
-        let memo_hash = body.binding(ledger.pool())?;
-        let mut entropy = [0u8; PROVER_ENTROPY_BYTES];
-        fill_random(&mut entropy);
-        let proof = prove_single(
-            verifier,
-            &root,
-            &body.to_air_spend(),
-            &memo_hash,
-            &input,
-            &outputs,
-            &entropy,
-        )?;
-        Ok(Envelope::SingleSpend {
-            verifier_id: verifier.id(),
-            spend: body,
-            proof,
-        })
+        self.prove_spend(verifier, ledger, vec![input], outputs, Some(payout), fee)
     }
 
-    fn two_notes(&self, ledger: &Ledger) -> Result<([InputNote; 2], u64)> {
-        let notes: [InputNote; 2] =
-            self.scan(ledger)?
-                .notes
-                .try_into()
-                .map_err(|notes: Vec<InputNote>| {
-                    anyhow::anyhow!("expected 2 unspent notes, found {}", notes.len())
-                })?;
-        let total = notes[0]
-            .value
-            .checked_add(notes[1].value)
-            .context("input sum overflow")?;
-        Ok((notes, total))
+    /// Send an encrypted payment and keep the change. A payment may use a
+    /// previously received note even if this wallet made no bitcoin deposit.
+    pub fn pay(&self, ledger: &Ledger, to: &Delivery<'_>, sats: u64) -> Result<Envelope> {
+        ensure!(sats > 0, "expected positive payment");
+        let inputs = self.scan(ledger)?.select(sats, 2)?;
+        let total = inputs.iter().map(|n| n.value).sum::<u64>();
+        let outputs = vec![
+            self.build_output(Some(to), sats)?,
+            self.build_output(None, total - sats)?,
+        ];
+        self.prove_spend(SingleVerifier::Sha256V2, ledger, inputs, outputs, None, 0)
     }
 
-    /// Withdraw both unspent notes in full. Bitcoin fees are paid separately.
+    /// Withdraw this wallet's entire balance. Bitcoin fees are paid separately.
     pub fn close(&self, ledger: &Ledger, payout: Payout) -> Result<Envelope> {
-        let (notes, total) = self.two_notes(ledger)?;
-        ensure!(payout.sats == total, "payout must equal the full balance");
-        self.prove_pair(
+        let inbox = self.scan(ledger)?;
+        ensure!(
+            payout.sats == inbox.balance()?,
+            "payout must equal the full balance"
+        );
+        self.prove_spend(
             SingleVerifier::Sha256V2,
             ledger,
-            notes,
+            inbox.notes,
             Vec::new(),
             Some(payout),
             0,
@@ -396,45 +398,54 @@ impl Wallet {
         payout: Option<Payout>,
         fee: u64,
     ) -> Result<Envelope> {
-        let (notes, total_in) = self.two_notes(ledger)?;
-        let payout_sats = payout.map_or(0, |p| p.sats);
-        let change = total_in
+        let inbox = self.scan(ledger)?;
+        ensure!(inbox.notes.len() == 2, "expected two unspent notes");
+        let change = inbox
+            .balance()?
             .checked_sub(pay_sats)
-            .and_then(|v| v.checked_sub(payout_sats))
+            .and_then(|v| v.checked_sub(payout.map_or(0, |p| p.sats)))
             .and_then(|v| v.checked_sub(fee))
             .context("insufficient consolidated balance")?;
         let mut pairs = vec![self.build_output(Some(to), pay_sats)?];
         if change > 0 {
             pairs.push(self.build_output(None, change)?);
         }
-        self.prove_pair(verifier, ledger, notes, pairs, payout, fee)
+        self.prove_spend(verifier, ledger, inbox.notes, pairs, payout, fee)
     }
 
-    fn prove_pair(
+    fn prove_spend(
         &self,
         verifier: SingleVerifier,
         ledger: &Ledger,
-        mut notes: [InputNote; 2],
+        mut notes: Vec<InputNote>,
         pairs: Vec<(OutputNote, SealedNote)>,
         payout: Option<Payout>,
         fee: u64,
     ) -> Result<Envelope> {
         let own = self.owner();
-        let cm0 = commitment(notes[0].value, ASSET, &own, &notes[0].blinding)?;
-        let cm1 = commitment(notes[1].value, ASSET, &own, &notes[1].blinding)?;
-        let mut nf0 = nullifier(&cm0, &notes[0].sk);
-        let mut nf1 = nullifier(&cm1, &notes[1].sk);
-        ensure!(nf0 != nf1, "duplicate input note");
-        // Keep each witness paired with its public nullifier without revealing scan order.
-        if nf0 > nf1 {
-            notes.swap(0, 1);
-            std::mem::swap(&mut nf0, &mut nf1);
+        ensure!(
+            (1..=2).contains(&notes.len()),
+            "a single proof spends one or two notes"
+        );
+        let mut markers = notes
+            .iter()
+            .map(|n| {
+                let cm = commitment(n.value, ASSET, &own, &n.blinding)?;
+                Ok(nullifier(&cm, &n.sk))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let [a, b] = markers.as_slice() {
+            ensure!(a != b, "duplicate input note");
+            if a > b {
+                notes.swap(0, 1);
+                markers.swap(0, 1);
+            }
         }
         let (outputs, sealed) = Self::outputs(pairs);
         let body = SpendBody {
             anchor: ledger.tree().len(),
-            nullifier: nf0,
-            second_nullifier: Some(nf1),
+            nullifier: markers[0],
+            second_nullifier: markers.get(1).copied(),
             fee,
             payout,
             notes: sealed,

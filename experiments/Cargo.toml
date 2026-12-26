@@ -1,0 +1,53 @@
+# Keep experimental bitcoin code out of the client dependency graph.
+[workspace]
+resolver = "3"
+members = ["pool", "shrincs"]
+default-members = ["."]
+
+[workspace.dependencies]
+anyhow = "1"
+bitcoin = "0.32.8"
+hex = "0.4"
+orbinum-memo = { git = "https://github.com/orbinum/crypto", rev = "9102ff953394a4958f4deafa32ed5e9beac3dd41" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+glyphteck-bitcoin = { path = "../l1" }
+
+[patch.crates-io]
+# Match the proof library's exact symbolic constraint degree implementation.
+p3-air = { git = "https://github.com/orbinum/crypto", rev = "9102ff953394a4958f4deafa32ed5e9beac3dd41" }
+
+[package]
+name = "glyphteck-hashcover"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+glyphteck-bitcoin.workspace = true
+bitcoin.workspace = true
+glyphteck-pool = { path = "pool" }
+glyphteck-shrincs = { path = "shrincs" }
+hkdf = "0.12"
+sha2 = "0.10"
+orbinum-keys = { git = "https://github.com/orbinum/crypto", rev = "9102ff953394a4958f4deafa32ed5e9beac3dd41" }
+orbinum-memo.workspace = true
+glyphteck-regtest = { path = "../regtest" }
+anyhow.workspace = true
+ff = "0.13"
+hex.workspace = true
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+zeroize = "1"
+bdk_shrincs = { git = "https://github.com/shrincsnet/bdk-dev", rev = "6c7e049a3416cc3ff1b635511419d62daefa0aec" }
+hashcover = { git = "https://github.com/SatoshiPortal/rust-hashcover", rev = "4bc359327141ed93262d58527f11825824c990b5" }
+sba-core = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sba-circuit = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sba-indexer = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sba-wallet = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+
+[profile.release]
+overflow-checks = true

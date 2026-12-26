@@ -1,0 +1,6 @@
+# CMake artifacts
+/*build*
+
+# Git artifacts
+*.patch
+!/ci/patches/spaceship.patch

@@ -2,40 +2,41 @@
 
 ## what an observer sees
 
-the [stock fixture](RECEIPT.md) has eight private payments and six public withdrawals. a payment inside the round changes who can open and spend a note. a withdrawal creates an ordinary bitcoin output. only the last step transfers bitcoin on chain.
+in a shielded transfer, the recipient gets an encrypted note they can spend again. the sender publishes commitments to new notes and unique markers for the notes being spent. wallets can check the proof without learning which old commitments the markers spend. a withdrawal creates a visible bitcoin output.
 
 | observer | information available |
 | --- | --- |
-| anyone reading stock blocks | five deposits, one cancellation, four linked funding paths, sixteen publication transactions, proofs, commitment and spend-marker lists, encrypted messages, six payout scripts and amounts, fees, timing and later spends |
-| someone who also knows this demo's plan | four wallets each put in 4.5 million sats and take out 3 million. two wallets each receive 3 million. the first group trade in pairs and then send to the second. each funder's net contribution is known |
-| coordinator | funding roles, two shuffled directories of public invoice keys, the routing rule linking those pseudonyms, batch contents, individual funding and signing progress, final payouts and collections. the wallet interface does not send the chosen amounts, note openings or attachment plaintext to the coordinator |
-| a wallet | its own role, amounts sent and received, private attachments and signing history, along with the shared directories and public data |
-| someone controlling the machine | all wallets, unlock files, keys, private state and process timing |
-| anyone reading research blocks | the sequence of pool states, deposits, withdrawals, pool total, fees, fixed-width event records, individual spend times and the separate two-claim program's public redemptions |
+| anyone reading stock blocks | deposits and cancellations, linked funding paths, proof sizes and counts, commitments, spend markers, encrypted messages, payout scripts and amounts, fees, timing and later spends |
+| coordinator | deposit amounts, shuffled invoices grouped by amount, sender schedule, active processes, proof submissions, signing progress, public withdrawals and collections. wallet requests omit the private recipient, transfer value, note opening and attachment plaintext |
+| a wallet | its own orders, sent and received amounts, attachments, keys and signing record, the shared schedule and invoice directory, and the public data |
+| someone controlling the machine | plaintext input files, all wallets, unlock files, keys, private state and process timing |
+| anyone reading research blocks | pool state changes, deposits, withdrawals, pool total, fees, fixed-width payment events, spend times and the separate claim program's redemptions |
 
-the [payment plan](src/payments.rs) is deliberately narrow. each of four funders samples a value from 1,500,001 through 2,024,288 sats. two peers exchange payments and then each spends its incoming note to the same new recipient, keeping change. that recipient can infer the sum of the pair’s second payments from the plan alone. two such pairs give six final balances of 3,000,000 sats. a participant can draw further conclusions from its own inputs. no anonymity set or general privacy bound follows from six equal withdrawals.
+**the public record can still give a payment away.** a single deposit followed by uniquely sized payouts can reveal a recipient's net gain. publishing the [test instructions](tests/rounds/forward) also reveals the route and amounts by design. knowing a schedule, an invoice key or the timing of a submission narrows the possibilities further. the [local runner](src/payments.rs) reads each order in its sending wallet process. process separation on one host provides no protection against the host.
 
-the [accounting comparison](src/settlement/private_payments.rs) holds the funding terms and the six payout scripts constant across two different sets of instructions. the publicly committed transcript changes. comparing the final amounts says nothing about whether proof, message or traffic distributions distinguish the scenarios.
+the [published stock recording](RECEIPT.md) used a particular schedule. four funders each deposited 4.5 million sats, exchanged payments in pairs, then spent incoming notes to new recipients. each funder sampled an initial value from 1,500,001 through 2,024,288 sats. the six equal withdrawals of 3 million sats reveal each funder's net contribution to anyone who knows the test. the recording contains no sender instruction files.
+
+the [accounting comparison](tests/rounds/private_payments.rs) holds the funding terms and payout scripts constant while changing routes and amounts. the final bitcoin payments match, while the transcript commitment changes. this comparison cannot establish indistinguishability or an anonymity set.
 
 ## bitcoin ownership
 
 | stage on stock core | who can act |
 | --- | --- |
-| after deposit | each depositor has its own one-time spending key. the fifth depositor cancels and later restores the exact same signed transaction |
+| after deposit | each depositor has its own one-time spending key. a cancelled deposit is refunded before any notes enter the round |
 | during private transfers | wallets verify and spend pending notes. no recipient can force a bitcoin payout |
-| during publication | each funder pays for its own four fragments. the first spend moves its principal and a fee share to its own reserve. mining fees and publisher income can already be paid if settlement stalls |
-| preparing settlement | after checking the transcript and their own claims, all four funders need a common draft. one missing signature can stop the payment |
+| during publication | each funder pays for its own publication fragments. the first spend moves its principal and a fee share to its own reserve. mining fees and publisher income can already be paid if settlement stalls |
+| preparing settlement | after checking the transcript and their own claims, all funders need a common draft. one missing signature can stop the payment |
 | after releasing a contribution | retain the exact signed bytes and live signing record. a signed contribution has no guaranteed unilateral refund if another participant withholds a signature |
-| after confirmation | six recipients control separate one-time bitcoin coins. both new recipients sign their own spends from restored state before the original funders or publisher return. delivery is batched for the experiment |
+| after confirmation | recipients control separate one-time bitcoin outputs. a recipient can sign their own spend from restored state before the funders or publisher return. delivery is batched for the experiment |
 | after a reorganization | rebuild from the confirmed chain. detaching the joint spend removes every payout. removing publication too restores the original deposits |
 
-the joint transaction settles all six withdrawals together. funding, publication and collection are separate. the [research pool](research/PROTOCOL.md) changes the withdrawal rule. the node enforces the selected program on a pool spend. a holder with its note, key, public history, current state, prover and fee budget can request an exit. competing transactions spend the same state coin, so a holder may need to rebuild the proof. neither demonstration guarantees confirmation.
+the joint transaction settles all withdrawals together. funding, publication and collection are separate. the [research pool](research/PROTOCOL.md) changes the withdrawal rule. the node enforces the selected program on a pool spend. a holder with its note, key, public history, current state, prover and fee budget can request an exit. competing transactions spend the same state coin, so a holder may need to rebuild the proof. neither demonstration guarantees confirmation.
 
 ## who verifies what
 
 - **bitcoin core** checks scripts, signatures, previous outputs and value conservation. [relay policy](https://bitcoincore.org/en/releases/30.0/) can differ by node. disconnected admission says nothing about propagation.
 - **the [stock reader](src/chain.rs)** reconstructs the funding graph, fragments, proof commitments, fee shares and outputs. joint signatures use [all outputs and one input](https://bips.dev/143/). the signed data output commits to the intended input roster. the reader checks that the actual input set matches it. bitcoin itself treats this commitment and the proof bytes as data.
-- **the [stock wallet](src/participant.rs)** retains the one-time keys and note seed. it checks the payment against its local instruction, signs its own contribution and reopens its encrypted state. on recovery the wallet opens its two redeemed notes, checks their sum and attachments against its confirmed withdrawal, and ensures it has no spendable notes left. the public reader cannot certify which person owns a hidden note.
+- **the [stock wallet](src/participant.rs)** retains the one-time keys and note seed. it checks the payment against its local instruction, signs its own contribution and reopens its encrypted state. on recovery the wallet opens its redeemed notes, checks their sum against the confirmed withdrawal, compares their openings and attachments with the saved decision, and ensures it has no spendable notes left. the public reader cannot certify which person owns a hidden note.
 - **the [research node](research/verifier/src/lib.rs)** verifies a recursive STARK bound to the actual transaction, previous outputs, locked program and state. users must separately check the initial deposit and program ID. public bitcoin has no obligation to enforce either experimental witness version.
 
 ## backup requirements
@@ -48,7 +49,7 @@ if creation stops, rerun the same command with the same output path and software
 
 successful creation replays the blocks, durably saves the public file and removes the private directory for that run. an interruption can leave private state behind. the larger research exercise resumes from the same working directory and removes its state on success. cleanup is ordinary file deletion. no secure erasure is claimed.
 
-in the [funded stock exercise](src/carrier.rs) the fifth depositor exits after signing and before broadcast. a new wallet process must recover the identical signed cancellation. the other wallets close before a fresh node imports the payment. new payout and publisher processes then reopen their records. in the [research exercise](research/src/funded.rs) the payout owner, offline recipient and both claimants reopen on the imported chain.
+in the [published stock round](RECEIPT.md) the fifth depositor exits after signing and before broadcast. a new wallet process must recover the identical signed cancellation. the other wallets close before a fresh node imports the payment. new payout and publisher processes then reopen their records. in the [research exercise](research/src/funded/plan.rs) the payout owner, offline recipient and both claimants reopen on the imported chain.
 
 a complete device loss can remove the unlock files and live signing history. restoring both the live state and snapshot to an earlier point or running independent copies of the same device is outside this protection. a deployable one-time wallet would need independently retained, rollback-resistant state.
 
@@ -79,7 +80,7 @@ the [workload](delivery/src/measurement.rs) starts groups of 4, 16, 64 and 128 l
 
 the [relay](delivery/src/mix.rs) uses three separate loopback processes with fresh ML-KEM keys. a sender wraps a fixed-width packet for each hop. each hop authenticates the current layer, collects the complete batch and shuffles before forwarding. the stock round also sends invoice registrations, private payment proofs, withdrawal proofs and collection transactions through the relay.
 
-the [transaction relay](regtest/src/relay.rs) collects signed bytes, with the driver using witness transaction IDs to restore the required order for deposits, publication and service collection. the joint transaction is a single assembled submission. [payout collections](src/carrier.rs) instead enter a group of six without an owner-specific transaction ID in the request. the driver orders them by their public previous outputs after shuffling. the two research payment programs use sequential spends of shared state. the four independent final research collections travel together.
+the [transaction relay](regtest/src/relay.rs) collects signed bytes, with the driver using witness transaction IDs to restore the required order for deposits, publication and service collection. the joint transaction is a single assembled submission. [payout collections](src/carrier.rs) enter a common batch without an owner-specific transaction ID in the request. the driver orders them by their public previous outputs after shuffling. the two research payment programs use sequential spends of shared state. the independent final research collections travel together.
 
 the demo does not hide traffic from its operator. a host can observe timing and files. the clients are local, relays can stop a batch and different packet classes have different sizes. no independent operators, cover traffic, remote discovery or censorship resistance have been demonstrated.
 

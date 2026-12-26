@@ -1,16 +1,13 @@
 //! A finite round of private payments followed by one atomic bitcoin settlement.
 //! No partial group, proposed withdrawal or published proof grants bitcoin credit.
 use crate::{
-    chain::SETTLED,
-    ledger::{Envelope, Ledger, SpendBody},
-    pqsb::Destination,
-    settlement::{CAPACITY, DENOMINATION, EXITS, PARTICIPANTS, PRINCIPAL, Partitions, Row, bind},
+    chain::AGG_WIDTH,
+    ledger::{Envelope, Ledger, Payout, SpendBody},
+    plan::Terms,
+    settlement::{Partitions, Row, bind},
 };
 use anyhow::{Context, Result, bail, ensure};
 use glyphteck_regtest::Coin;
-
-pub(crate) const LAYERS: usize = 2;
-pub(crate) const TRANSFERS: usize = PARTICIPANTS * LAYERS;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Settlement {
@@ -30,10 +27,10 @@ pub struct Settlement {
     pub payouts: Vec<Coin>,
 }
 
-/// Public envelopes. Both layers are immutable before the first exit proof.
+/// Public envelopes. All payments are fixed before the first exit proof.
 /// Withdrawals all spend against the same last root.
 pub(crate) struct Transcript {
-    pub batches: [Envelope; LAYERS],
+    pub batches: Vec<Envelope>,
     pub claims: Vec<Envelope>,
 }
 
@@ -57,38 +54,51 @@ impl Transcript {
         Ok((bytes, proofs))
     }
 
-    pub fn pack(&self) -> Result<Partitions> {
-        ensure!(self.claims.len() == EXITS, "incomplete withdrawal set");
-        let mut bytes = Vec::with_capacity(CAPACITY);
+    pub fn transfers(&self) -> Result<usize> {
+        self.batches
+            .iter()
+            .try_fold(0, |sum, env| Ok(sum + payments(env)?.len()))
+    }
+
+    pub fn pack(&self, terms: Terms) -> Result<Partitions> {
+        ensure!(!self.batches.is_empty(), "missing payments");
+        ensure!(
+            self.claims.len() == terms.exits,
+            "incomplete withdrawal set"
+        );
+        let mut bytes = Vec::with_capacity(terms.capacity());
         for item in self.envelopes() {
             let raw = item.encode()?;
             ensure!(
-                bytes.len() + 4 + raw.len() <= CAPACITY,
+                bytes.len() + 4 + raw.len() <= terms.capacity(),
                 "publication exceeds the quote"
             );
             bytes.extend(u32::try_from(raw.len())?.to_le_bytes());
             bytes.extend(raw);
         }
-        bytes.resize(CAPACITY, 0);
-        Partitions::new(bytes)
+        bytes.resize(terms.capacity(), 0);
+        Partitions::new(terms, bytes)
     }
 
     pub fn read(parts: &Partitions) -> Result<Self> {
         let mut bytes = parts.bytes();
-        let mut next = || -> Result<Envelope> {
-            let (n, rest) = bytes
-                .split_first_chunk::<4>()
-                .context("missing envelope length")?;
-            let (raw, rest) = rest
-                .split_at_checked(u32::from_le_bytes(*n) as usize)
-                .context("incomplete envelope")?;
+        let mut batches = Vec::new();
+        while let Some((length, rest)) = bytes.split_first_chunk::<4>() {
+            let n = u32::from_le_bytes(*length) as usize;
+            if n == 0 {
+                break;
+            }
+            let (raw, rest) = rest.split_at_checked(n).context("incomplete envelope")?;
             let env = Envelope::decode(raw)?;
             ensure!(env.encode()? == raw, "non-canonical envelope");
+            batches.push(env);
             bytes = rest;
-            Ok(env)
-        };
-        let batches = [next()?, next()?];
-        let claims = (0..EXITS).map(|_| next()).collect::<Result<_>>()?;
+        }
+        ensure!(
+            batches.len() > parts.terms.exits,
+            "incomplete payment transcript"
+        );
+        let claims = batches.split_off(batches.len() - parts.terms.exits);
         ensure!(
             bytes.iter().all(|&b| b == 0),
             "unexpected data after withdrawals"
@@ -97,14 +107,16 @@ impl Transcript {
     }
 
     /// Validate the complete transcript before deriving the authorized bitcoin outputs.
-    pub fn apply(&self, ledger: &mut Ledger, rows: &[Row]) -> Result<Vec<Destination>> {
-        bind(ledger, rows)?;
+    pub fn apply(&self, terms: Terms, ledger: &mut Ledger, rows: &[Row]) -> Result<Vec<Payout>> {
+        ensure!(!self.batches.is_empty(), "missing payments");
+        bind(terms, ledger, rows)?;
         for batch in &self.batches {
-            apply_batch(ledger, batch)?;
+            apply_batch(ledger, terms.settled(), batch)?;
         }
         let payees = self.claims.iter().map(claim).collect::<Result<Vec<_>>>()?;
         ensure!(
-            payees.len() == EXITS && payees.windows(2).all(|p| p[0] < p[1]),
+            payees.len() == terms.exits
+                && payees.windows(2).all(|p| p[0].recipient < p[1].recipient),
             "expected distinct ordered withdrawals"
         );
         for withdrawal in &self.claims {
@@ -112,21 +124,21 @@ impl Transcript {
                 bail!("expected withdrawal")
             };
             ensure!(spend.anchor == ledger.tree().len(), "stale withdrawal");
-            ledger.apply_at(SETTLED, withdrawal)?;
+            ledger.apply_at(terms.settled(), withdrawal)?;
         }
         ensure!(
             ledger.balance() == 0
                 && ledger.batch_fees() == 0
-                && ledger.payouts().len() == EXITS
+                && ledger.payouts().len() == terms.exits
                 && ledger.spent_count() == ledger.notes().len()
-                && ledger.tree().len() as usize == PARTICIPANTS + 2 * TRANSFERS,
+                && ledger.tree().len() as usize == terms.funders + 2 * self.transfers()?,
             "round did not close"
         );
         Ok(payees)
     }
 }
 
-pub(crate) fn claim(env: &Envelope) -> Result<Destination> {
+pub(crate) fn claim(env: &Envelope) -> Result<Payout> {
     let Envelope::SingleSpend { spend, .. } = env else {
         bail!("expected single withdrawal")
     };
@@ -134,36 +146,37 @@ pub(crate) fn claim(env: &Envelope) -> Result<Destination> {
     ensure!(
         spend.fee == 0
             && spend.notes.is_empty()
-            && spend.second_nullifier.is_some_and(|n| spend.nullifier < n)
-            && payout.sats == DENOMINATION,
+            && spend.second_nullifier.is_none_or(|n| spend.nullifier < n)
+            && payout.sats > 0,
         "invalid withdrawal plan"
     );
-    Ok(payout.recipient)
+    Ok(payout)
 }
 
 pub(crate) fn payments(env: &Envelope) -> Result<&[SpendBody]> {
-    let Envelope::AggBatch { spends, .. } = env else {
-        bail!("expected private batch")
-    };
-    Ok(spends)
+    match env {
+        Envelope::SingleSpend { spend, .. } => Ok(std::slice::from_ref(spend)),
+        Envelope::AggBatch { spends, .. } if spends.len() == AGG_WIDTH => Ok(spends),
+        _ => bail!("unsupported payment proof"),
+    }
 }
 
-pub(crate) fn apply_batch(ledger: &mut Ledger, env: &Envelope) -> Result<()> {
+pub(crate) fn apply_batch(ledger: &mut Ledger, height: u32, env: &Envelope) -> Result<()> {
+    let balance = ledger.balance();
     let spends = payments(env)?;
     ensure!(
-        spends.len() == PARTICIPANTS
-            && spends.windows(2).all(|p| p[0].nullifier < p[1].nullifier)
+        spends.windows(2).all(|p| p[0].nullifier < p[1].nullifier)
             && spends.iter().all(|s| s.anchor == ledger.tree().len()
-                && s.second_nullifier.is_none()
+                && s.second_nullifier.is_none_or(|other| s.nullifier < other)
                 && s.payout.is_none()
                 && s.fee == 0
                 && s.notes.len() == 2
                 && s.notes[0].commitment < s.notes[1].commitment),
         "invalid private payment shape"
     );
-    ledger.apply_at(SETTLED, env)?;
+    ledger.apply_at(height, env)?;
     ensure!(
-        ledger.balance() == PRINCIPAL * PARTICIPANTS as u64 && ledger.payouts().is_empty(),
+        ledger.balance() == balance && ledger.payouts().is_empty(),
         "payment changed the pooled total"
     );
     ledger.bind_payments(&env.encode()?);

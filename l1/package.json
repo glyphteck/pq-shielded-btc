@@ -1,0 +1,17 @@
+{
+  "name": "@glyphteck/bitcoin-l1",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "type": "commonjs",
+  "description": "Bitcoin L1 wallet, chain providers and data reader for a supplied Rust WebAssembly module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./js/index.js",
+    "./store": "./js/store.js",
+    "./node": "./js/node.js"
+  },
+  "files": [
+    "js",
+    "bitcoingenesis.json"
+  ]
+}

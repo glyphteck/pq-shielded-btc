@@ -1,0 +1,5 @@
+{
+  "accounts": 65,
+  "deposit_sats": 4136000,
+  "payment": { "min_sats": 1000000, "max_sats": 3000000 }
+}

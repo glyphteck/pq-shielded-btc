@@ -1,6 +1,11 @@
 pq shielded btc
 Copyright 2026 Glyphteck Corp and contributors
 
+The bitcoin/ directory contains a source fork of Bitcoin Core, distributed
+under the MIT license in bitcoin/COPYING. Third-party code in that tree
+retains its respective notices. See BITCOIN.md for provenance and changes.
+https://github.com/bitcoin/bitcoin
+
 This project builds on the shielded-bitcoin research published by
 PostCryptum Research (https://github.com/77ph/shielded-bitcoin)
 under the Apache License, Version 2.0.

@@ -1,0 +1,31 @@
+# verify a public bitcoin history
+
+the [stock reader](src/lib.rs) submits the recorded blocks to a temporary, disconnected bitcoin core node, asks the stock round verifier to check the proofs and settlement, and reconciles its claimed publications and spends with [the l1 block reader](../l1/src/bitcoin_vault.rs). the report describes public backing and payouts. it does not confer control of any output.
+
+from the repository root, put a trusted `bitcoind` on the path. the [included node](../BITCOIN.md) runs ordinary bitcoin rules. no wallet keys or remote endpoint are required.
+
+```sh
+cargo run --manifest-path reader/Cargo.toml --locked --release -p glyphteck-bitcoin-reader -- fixtures/regtest.json
+```
+
+compare with [the receipt](../RECEIPT.md). to use the same reader in node, place the executable on a trusted path. these commands assume the default cargo target directory.
+
+```sh
+cargo build --manifest-path reader/Cargo.toml --locked --release -p glyphteck-bitcoin-reader
+export PATH="$PWD/reader/target/release:$PATH"
+node --input-type=module -e '
+  import { resolve } from "node:path";
+  import { readBitcoinVault } from "./l1/js/node.js";
+  console.log(await readBitcoinVault(resolve("fixtures/regtest.json")));
+'
+```
+
+the node entry point accepts one absolute file path. it starts the stock verifier only when requested, with no wasm, signing, node configuration or account argument. supply only trusted public files.
+
+## modified consensus experiment
+
+the distinct [research reader](research/src/main.rs) needs the [research build](../research/README.md) and its `glyphteck-proof-regtestd` on the path. it checks a different fixture with different node rules. use it only on disconnected regtest.
+
+```sh
+cargo run --manifest-path reader/Cargo.toml --locked --release -p glyphteck-research-reader -- research/fixtures/funded-regtest.json
+```

@@ -1,12 +1,12 @@
 [workspace]
 members = ["regtest", "delivery"]
 default-members = ["."]
-exclude = ["research"]
+exclude = ["bitcoin", "l1", "reader", "experiments", "research"]
 resolver = "3"
 
 [package]
 name = "pq-shielded-btc"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Post-quantum Bitcoin research in Rust. Replay shielded BTC payments on Bitcoin Core regtest with no soft fork, or try the optional STARK verifier."
 repository = "https://github.com/glyphteck/pq-shielded-btc"

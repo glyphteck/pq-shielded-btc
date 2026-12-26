@@ -68,27 +68,37 @@ python3 research/run.py replay research/fixtures/funded-regtest.json
 
 replay imports the public blocks into a fresh, disconnected node. it uses neither the guest compiler nor the external prover. the [runner](run.py) builds `glyphteck-proof-regtestd` separately from the installed `bitcoind`. the [shared regtest client](../regtest/src/lib.rs) requires the expected node identity, a temporary data directory, disabled peer networking and a loopback rpc connection.
 
-to read the same results in rust, build the node with the command below and add the printed binary's directory to your path. call `glyphteck_proof_research::funded::Round::read(path)?.replay()?`. the [receipt](src/funded.rs) separates the two opening data outputs from later proofs carried in input witnesses. it reports the verified tip, both program IDs, unspent amounts and costs by stage. a consuming workspace needs the same [miniscript patch](Cargo.toml) for the signet library.
+to read the same results in rust, build the node with the command below and add the printed binary's directory to your path. call `glyphteck_proof_research::funded::Round::read(path)?.replay()?`. the [reader](src/funded/reader.rs) follows the state outputs and validates each opening and all later spends. it reports the verified tip, pinned program IDs, unspent amounts and costs. a pool spend with a public payout may also contain a private payment. a reader cannot tell which recipient spent an earlier note. a consuming workspace needs the same [miniscript patch](Cargo.toml) for the signet library.
 
 to build only the node, reproduce the program IDs or produce new payments, run the corresponding command.
 
 ```sh
 python3 research/run.py node
 python3 research/run.py images
-python3 research/run.py create ./my-payments.json
+python3 research/run.py create research/tests/rounds/receive.json ./my-payments.json
 ```
 
 `images` prints the two identifiers for comparison with the reviewed [wallet pins](programs/images.json). `create` requires both matches and an unused output filename. [the installer](tools.py) verifies the [RISC Zero rust compiler](https://github.com/risc0/rust/releases/tag/r0.1.97.0) and [local prover](https://github.com/risc0/risc0/releases/tag/v3.2.0) archives with SHA-256 before extraction in the target directory. the tool pins cover apple silicon macOS and linux x86-64. the reference run used apple silicon. the [guest build](tools.py) uses the research workspace lock and a stripped profile with remapped paths. five local builds through four path lengths produced byte-identical guest executables and matching image IDs. linux has not been exercised here. rust 1.98.1 on macOS reports a future compatibility warning for `block 0.1.6`, a dependency of `metal`. the prover runs locally. creation checks mempool admission before mining, restarts for recovery and replays on a new node before writing the fixture.
 
-if interrupted, repeat the same command with the same output path. the runner reuses the original funding and completed work. keep the [disposable wallet state](../BOUNDARIES.md#backup-requirements) private. the local account has access to the unlock files.
+### choose a payment history
+
+the [receive plan](tests/rounds/receive.json) runs a pool on its own. one wallet pays another, then goes offline. the recipient returns after a restart and withdraws. the [funded plan](tests/rounds/funded.json) adds more deposits, forwarding, a public payout during a private transfer and a separate two-claim payment. edit your own local plan to choose a different history. replay reads only the blocks.
+
+- each entry in `deposits` funds a named wallet. the amounts can differ. the pool pays proof fees from its balance.
+- `payments` run in order. a wallet spends its one or two notes, pays the fee and any `withdrawal_sats`, then samples an amount between `min_sats` and `max_sats` inclusive and keeps the change. the plan must leave enough money for every later step across the whole range.
+- `withdrawals` lists the wallets that return after a restart to collect their balances. the pool must retain enough backing for a spendable bitcoin output.
+- include `split` to run a separate payment alongside the pool. its proof program has two claims. `first_claim_sats` allocates the first. the second receives the remainder after funding and issuance fees.
+- anyone who can read a plan knows its routes and ranges. setting both endpoints equal makes an amount reproducible and reveals it to the coordinator. only the payer's wallet chooses the exact amount when the range has multiple values.
+
+keep the saved block file within the [reader’s 16 MiB limit](../regtest/src/round.rs). for a larger recovery exercise, use [the scale runner](#exercise-a-larger-pool). if interrupted, repeat the same command with the same plan and output path. the runner reuses the original funding and completed work. keep the [disposable wallet state](../BOUNDARIES.md#backup-requirements) private. the local account has access to the unlock files.
 
 ## exercise a larger pool
 
 ```sh
-python3 research/run.py scale
+python3 research/run.py scale research/tests/rounds/recovery.json
 ```
 
-the [scale run](src/scale.rs) uses the same programs as creation. it starts 65 owner processes, funds 65 separate coins and confirms 65 deposits to one pool. all wallet processes exit. a fresh node replays the chain and all 65 wallets reopen from disk and recover their own balances. the oldest and newest depositors each pay a new recipient. the recipient spends both notes in a withdrawal, collects independently and checks its balance on both sides of a two-block rollback. after an interruption, repeat the command from the same directory. the run discards its local state on success. expect it to take longer than the recorded round.
+the [recovery plan](tests/rounds/recovery.json) sets the number of independently funded wallets, their deposits and the payment range. the [scale run](src/scale.rs) needs at least two depositors and uses full-subsidy regtest coinbases before the first halving. the recorded exercise used 65. after funding, all wallet processes exit. a fresh node replays the chain and all wallets reopen from disk and recover their own balances. the oldest and newest depositors each pay a new recipient. the recipient spends both notes in a withdrawal, collects independently and checks its balance on both sides of a two-block rollback. after an interruption, repeat the command with the same plan file. the run discards its local state on success. expect it to take longer than the recorded round.
 
 the [private delivery workload](../BOUNDARIES.md#what-the-transport-measures) is available without the node or prover through `python3 research/run.py privacy`.
 
@@ -105,15 +115,17 @@ the source descends from [bitcoin core 32.99 at f313699](https://github.com/bitc
 
 we compared the prepared source to all 3,448 files and links in the pinned archive, including executable modes. only the nine files in the local patch differed. the patch links the [proof verifier](verifier/src/lib.rs), adds local relay policy and restricts the distinct executable to disconnected regtest. the verifier's normal rust dependency graph contains 138 packages including the verifier. this includes the pinned zkVM library used for recursive verification. the BDK wallet, proving client, guest compiler and payment logic stay outside that graph. see the [shared research lockfile](Cargo.lock), [bitcoin MIT license](COPYING-bitcoin) and [notices](../NOTICE).
 
-## what the programs do
+## how the recorded payments worked
+
+the amounts and roles below describe the original [public fixture](fixtures/funded-regtest.json). the replay groups pool spends by whether a public payout is present. the wallet instructions tell us which payment was forwarded.
 
 **pool.** four separate wallets each start with 5,000,000,000 sats. each deposits 4,136,000 sats, enough for 4,000,000 sats of principal and one payment fee. the opening costs 14,418 miner sats and returns 4,995,849,582 sats as change. each subsequent depositor spends a personal coin alongside the current pool, pays 139,000 sats and gets 4,995,725,000 sats back.
 
-each wallet chooses its payment amount privately and keeps change. the first two pay the same recipient. the third pays a new recipient. the fourth pays the first wallet and also withdraws one million sats publicly. the first recipient spends two incoming notes to make a fifth private payment to the third payment's recipient. transfers publish unique spend markers, called nullifiers. new notes, public payouts and fees must reconcile with the consumed value. the source reveals the roles in this workload. the later public withdrawal reveals the sum of two receipts less the exit fee.
+each wallet chooses its payment amount privately and keeps change. the first two pay the same recipient. the third pays a new recipient. the fourth pays the first wallet and also withdraws one million sats publicly. the first recipient spends two incoming notes to make a fifth private payment to the third payment's recipient. transfers publish unique spend markers, called nullifiers. new notes, public payouts and fees must reconcile with the consumed value. the local plan reveals the roles in this workload. the later public withdrawal reveals the sum of two receipts less the exit fee.
 
 **split.** a fifth wallet funds two independent claims. the second recipient redeems first. the first then redeems the remaining claim and closes the output. this program has no transferable notes or pool history. each recipient uses their own backup and the latest confirmed state.
 
-**recovery.** in [fresh creation](src/funded.rs) the initial node and wallet processes stop. a fresh node imports the blocks. the offline recipient, first withdrawal owner and both claimants reopen their wallets. detaching heights 112–116 removes both of the recipient’s receipts. in this fixture, restoring those blocks recovers a combined 3,233,443 sats. the recipient withdraws 3,097,443 sats and spends the payout for 3,094,337 sats after the second fee. the four payout owners deliver their personal spends together through the [relay](../regtest/src/relay.rs). neither payment program needs another update.
+**recovery.** during [creation](src/funded/plan.rs) the initial node and wallet processes stop. a fresh node imports the blocks. the offline recipient, first withdrawal owner and both claimants reopen their wallets. detaching heights 112–116 removes both of the recipient’s receipts. in this fixture, restoring those blocks recovers a combined 3,233,443 sats. the recipient withdraws 3,097,443 sats and spends the payout for 3,094,337 sats after the second fee. the four payout owners deliver their personal spends together through the [relay](../regtest/src/relay.rs). neither payment program needs another update.
 
 ## recorded round
 

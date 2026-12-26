@@ -1,21 +1,22 @@
 //! The driver collects shuffled invoices, proofs and withdrawals. It sees the
 //! invoice directory and public payouts. Note openings stay inside the wallets.
 use crate::{
+    Plan,
     agg::{LocalSpendProof, aggregate_tree},
-    chain::{Chain, PUBLISHED, READY, SETTLED, VERIFIER},
+    chain::{AGG_WIDTH, Chain, VERIFIER},
     clearing::{Transcript, claim},
     ledger::{Envelope, SpendBody, agg_verifier_id},
     participant::Agent,
     payments::{Directory, Invoice},
-    pqsb::{fee, verify_inputs},
-    settlement::{EXITS, PARTICIPANTS, PARTS, Row},
+    pqsb::{Purpose, fee, verify_inputs},
+    settlement::Row,
 };
 use anyhow::{Context, Result, ensure};
 use bitcoin::{Sequence, Transaction, absolute::LockTime, transaction::Version};
 use glyphteck_delivery::{local, mix::Mailbox, recovery::Store};
 use glyphteck_regtest::{Coin, RegtestNode, relay, spending};
 use serde::{Serialize, de::DeserializeOwned};
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 
 pub(crate) const INVOICE_PACKET: usize = 1_280;
 pub(crate) const WALLET_PACKET: usize = 400_000;
@@ -31,7 +32,7 @@ pub(crate) fn packet<T: Serialize>(item: &T, width: usize) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-fn unpack<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<T> {
+pub(crate) fn unpack<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<T> {
     let (n, rest) = bytes
         .split_first_chunk::<4>()
         .context("missing frame length")?;
@@ -42,18 +43,32 @@ fn unpack<T: DeserializeOwned>(bytes: Vec<u8>) -> Result<T> {
     local::decode(body)
 }
 
-fn invoices(agents: &[Agent]) -> Result<Vec<Invoice>> {
+/// Validate every wallet's instructions before funding or signing. The
+/// coordinator obtains shuffled invoices, never the private orders.
+pub(crate) fn register(plan: &Plan, path: &Path, agents: &[Agent]) -> Result<()> {
+    ensure!(agents.len() == plan.wallets.len());
     let inbox = Mailbox::start(agents.len(), INVOICE_PACKET)?;
-    for agent in agents {
-        agent.register(inbox.address())?;
+    for (agent, spec) in agents.iter().zip(&plan.wallets) {
+        agent.register(inbox.address(), spec.deposit_sats)?;
     }
     let mut invoices = inbox
         .collect()?
         .into_iter()
         .map(unpack::<Invoice>)
         .collect::<Result<Vec<_>>>()?;
-    invoices.sort_unstable_by_key(|i| i.owner);
-    Ok(invoices)
+    invoices.sort_unstable_by(|a, b| {
+        b.deposit_sats
+            .cmp(&a.deposit_sats)
+            .then(a.owner.cmp(&b.owner))
+    });
+    let directory = Directory {
+        plan: plan.clone(),
+        invoices,
+    };
+    for (agent, spec) in agents.iter().zip(&plan.wallets) {
+        agent.load(&directory, path, spec.deposit_sats)?;
+    }
+    Ok(())
 }
 
 // Do expensive work before opening a timed relay batch. All users submit
@@ -68,9 +83,7 @@ pub(crate) fn submissions<T: DeserializeOwned>(agents: &[Agent]) -> Result<Vec<T
 
 fn aggregate(store: &Store, agents: &[Agent], layer: usize) -> Result<Envelope> {
     let start = Instant::now();
-    for agent in agents {
-        agent.prove()?;
-    }
+    ensure!(agents.len() == AGG_WIDTH);
     let packets: Vec<(Vec<u8>, LocalSpendProof)> = submissions(agents)?;
     let mut leaves = packets
         .into_iter()
@@ -111,7 +124,7 @@ fn aggregate(store: &Store, agents: &[Agent], layer: usize) -> Result<Envelope> 
         },
     )?;
     Ok(Envelope::AggBatch {
-        verifier_id: agg_verifier_id(PARTICIPANTS, VERIFIER),
+        verifier_id: agg_verifier_id(AGG_WIDTH, VERIFIER),
         spends,
         proof,
     })
@@ -125,30 +138,43 @@ pub(crate) fn clear(
     chain: &Chain,
     mut funders: Vec<(Row, Agent)>,
     receivers: &[Agent],
+    plan: &Plan,
 ) -> Result<()> {
+    let terms = chain.terms;
     ensure!(
-        chain.blocks.len() == READY as usize
-            && funders.len() == PARTICIPANTS
-            && receivers.len() + PARTICIPANTS == EXITS
+        chain.blocks.len() == terms.ready() as usize
+            && funders.len() == terms.funders
+            && receivers.len() + terms.funders == terms.exits
+            && plan.terms()? == terms
     );
     funders.sort_unstable_by_key(|(row, _)| row.source.point);
     let (rows, payers): (Vec<_>, Vec<_>) = funders.into_iter().unzip();
-    let directory = Directory {
-        payers: invoices(&payers)?,
-        receivers: invoices(receivers)?,
-    };
     let wallets = payers.iter().chain(receivers).cloned().collect::<Vec<_>>();
     for wallet in &wallets {
-        wallet.begin(chain, &rows, &directory)?;
+        wallet.begin(chain, &rows)?;
     }
-    let prepare = |layer| -> Result<Envelope> {
-        let env = aggregate(store, &payers, layer)?;
+    let mut batches = Vec::new();
+    for (step, senders) in plan.batches.iter().enumerate() {
+        let mut active = Vec::new();
+        for wallet in &wallets {
+            if wallet.prove()? {
+                active.push(wallet.clone());
+            }
+        }
+        ensure!(active.len() == senders.len(), "incomplete payment batch");
+        let env = if active.len() == 1 {
+            let bytes = submissions::<Vec<u8>>(&active)?
+                .pop()
+                .context("missing payment proof")?;
+            Envelope::decode(&bytes)?
+        } else {
+            aggregate(store, &active, step + 1)?
+        };
         for wallet in &wallets {
             wallet.apply(&env)?;
         }
-        Ok(env)
-    };
-    let batches = [prepare(1)?, prepare(2)?];
+        batches.push(env);
+    }
     let start = Instant::now();
     for wallet in &wallets {
         wallet.close()?;
@@ -157,42 +183,39 @@ pub(crate) fn clear(
         .into_iter()
         .map(|bytes| {
             let env = Envelope::decode(&bytes)?;
-            Ok((claim(&env)?, env))
+            Ok((claim(&env)?.recipient, env))
         })
         .collect::<Result<Vec<_>>>()?;
     claims.sort_unstable_by_key(|(dest, _)| *dest);
     let claims = claims.into_iter().map(|(_, env)| env).collect();
     let transcript = Transcript { batches, claims };
     let mut ledger = chain.deposits()?.ledger;
-    transcript.apply(&mut ledger, &rows)?;
-    let parts = transcript.pack()?;
+    transcript.apply(terms, &mut ledger, &rows)?;
+    let parts = transcript.pack(terms)?;
     let (bytes, proofs) = transcript.size()?;
     println!(
-        "six withdrawal proofs in {:.2?}   {bytes} envelope bytes   {proofs} proof bytes",
+        "{} withdrawal proofs in {:.2?}   {bytes} envelope bytes   {proofs} proof bytes",
+        wallets.len(),
         start.elapsed()
     );
     for wallet in &wallets {
         wallet.approve(parts.bytes())?;
     }
-    println!("all six wallets verified two layers and their own withdrawal, settlement pending");
+    println!("all wallets verified their payments and withdrawals, settlement pending");
     let mut pending = vec![];
     for (i, agent) in payers.iter().enumerate() {
-        println!(
-            "signing four publication fragments for funder {}/{}",
-            i + 1,
-            PARTICIPANTS
-        );
+        println!("signing publication for funder {}/{}", i + 1, terms.funders);
         let signed = agent.publish()?;
-        ensure!(signed.len() == PARTS);
+        ensure!(signed.len() == terms.parts);
         pending.extend(signed);
     }
     for (i, tx) in relay::deliver(pending)?.iter().enumerate() {
-        node.broadcast_and_mine(tx, READY + 1 + i as u32, fee(&tx.output))?;
+        node.broadcast_and_mine(tx, terms.ready() + 1 + i as u32, fee(&tx.output))?;
     }
-    let published = Chain::read(node)?;
+    let published = Chain::read(node, terms)?;
     let proposal = published.proposed()?;
     ensure!(
-        published.blocks.len() == PUBLISHED as usize
+        published.blocks.len() == terms.published() as usize
             && proposal.carriers.parts.bytes() == parts.bytes()
             && proposal.carriers.rows == rows
     );
@@ -202,12 +225,12 @@ pub(crate) fn clear(
     let coins = &proposal.carriers.coins;
     let outputs = proposal.outputs;
     let tx = relay::assembled(authorize(coins, &payers, outputs.clone())?)?;
-    let cost = verify_inputs(coins, &tx, &outputs)?;
-    node.broadcast_and_mine(&tx, SETTLED, cost)?;
+    let cost = verify_inputs(coins, &tx, &outputs, Purpose::Joint)?;
+    node.broadcast_and_mine(&tx, terms.settled(), cost)?;
     println!(
         "joint settlement confirmed   {} inputs   {} withdrawals   {} vB   {cost} miner sats",
         tx.input.len(),
-        EXITS,
+        terms.exits,
         tx.vsize()
     );
     Ok(())
