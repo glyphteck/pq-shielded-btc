@@ -262,6 +262,7 @@ async fn inspect(h: &Host, a: &Value, burn: bool) -> Result<Value> {
             {
                 verify_finalized(h, op, &pk).await?;
             }
+            crate::bitcoin_escrow::retire(h, &s, &w, net, uid).await?;
             let observed = scan(h, &w, net).await?;
             h.call("closeKeys", json!([])).await;
             chain(&h.call("identity", json!([])).await, net, Some(expected))?;
@@ -307,6 +308,9 @@ async fn inspect(h: &Host, a: &Value, burn: bool) -> Result<Value> {
                 .as_object_mut()
                 .unwrap()
                 .retain(|_, op| op["walletId"] != id);
+            if let Some(rows) = next["escrows"].as_object_mut() {
+                rows.retain(|_, record| record["walletId"] != id);
+            }
             Ok(next)
         })
         .await;

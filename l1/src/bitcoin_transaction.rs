@@ -104,7 +104,8 @@ pub fn weight(input_count: usize, output_scripts: &[usize], witness_bytes: usize
             .sum::<usize>();
     4 * base + 2 + witness_bytes
 }
-#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SignedTx {
     pub txid: String,
     pub hex: String,

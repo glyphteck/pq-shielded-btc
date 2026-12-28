@@ -13,6 +13,7 @@ mod bitcoin_inventory_port;
 pub mod bitcoin_machine;
 pub mod bitcoin_types;
 pub use bitcoin_inventory::rule as bitcoin_inventory_rule;
+mod bitcoin_escrow;
 mod bitcoin_funding;
 mod bitcoin_journal;
 #[cfg(target_arch = "wasm32")]

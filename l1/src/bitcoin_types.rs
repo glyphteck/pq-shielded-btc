@@ -142,6 +142,16 @@ pub(crate) enum Command {
     RevealSign,
     RevealVerify,
     RevealFunding,
+    EscrowParticipant,
+    OfferEscrow,
+    AcceptEscrow,
+    Escrows,
+    Escrow,
+    PrepareEscrowFunding,
+    FundEscrow,
+    PrepareEscrowSettlement,
+    ApproveEscrowSettlement,
+    SettleEscrow,
     PreparePayment,
     PreparePublication,
     PrepareInscriptionTransfer,
@@ -158,6 +168,20 @@ pub(crate) enum Command {
     Unknown,
 }
 impl Command {
+    pub(crate) fn escrow(self) -> bool {
+        matches!(
+            self,
+            Self::EscrowParticipant
+                | Self::OfferEscrow
+                | Self::AcceptEscrow
+                | Self::Escrows
+                | Self::Escrow
+                | Self::PrepareEscrowFunding
+                | Self::PrepareEscrowSettlement
+                | Self::ApproveEscrowSettlement
+                | Self::SettleEscrow
+        )
+    }
     pub fn parse(name: &str) -> Self {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
             .expect("string discriminant with an unknown variant")

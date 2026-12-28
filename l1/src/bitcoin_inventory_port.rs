@@ -92,6 +92,14 @@ fn output(v: &Value) -> Result<JsValue, JsValue> {
         Value::Null => JsValue::NULL,
     })
 }
+pub(crate) fn escrow_input(
+    command: crate::bitcoin_types::Command,
+    input: &JsValue,
+) -> Result<JsValue, JsValue> {
+    let value = read_value(input, 0, true)?;
+    crate::bitcoin_escrow::admit_request(command, &value)?;
+    output(&value)
+}
 fn js_text(s: &str) -> JsString {
     JSON::parse(&format!("\"{s}\""))
         .expect("canonical JSON string")
@@ -113,17 +121,19 @@ impl BitcoinInventory {
     pub fn new(command: String, input: &JsValue) -> Result<BitcoinInventory, JsValue> {
         use crate::bitcoin_types::Command;
         let command = Command::parse(&command);
-        let strict = matches!(
-            command,
-            Command::SendPayment
-                | Command::SendInscriptionTransfer
-                | Command::Publish
-                | Command::PaymentSign
-                | Command::PaymentVerify
-                | Command::RevealSign
-                | Command::RevealVerify
-                | Command::RevealFunding
-        );
+        let strict = command.escrow()
+            || matches!(
+                command,
+                Command::FundEscrow
+                    | Command::SendPayment
+                    | Command::SendInscriptionTransfer
+                    | Command::Publish
+                    | Command::PaymentSign
+                    | Command::PaymentVerify
+                    | Command::RevealSign
+                    | Command::RevealVerify
+                    | Command::RevealFunding
+            );
         Ok(Self(Machine::start(command, read_value(input, 0, strict)?)))
     }
     pub fn next(&mut self, response: &JsValue) -> Result<JsValue, JsValue> {

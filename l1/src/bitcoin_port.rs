@@ -404,6 +404,10 @@ pub fn bitcoin_sdk_input(method: &str, input: &JsValue) -> Result<JsValue, JsVal
     if !plain_object(&input)? {
         return Err(Failure::new(format!("{name}: invalid ")).into());
     }
+    let command = crate::bitcoin_types::Command::parse(method);
+    if command.escrow() || command == crate::bitcoin_types::Command::FundEscrow {
+        return crate::bitcoin_inventory_port::escrow_input(command, &input);
+    }
     let missing_bytes = || Failure::new("bitcoin publication bytes must be a Uint8Array");
     for key in keys(&input)?.iter() {
         let k = key.as_string().unwrap();

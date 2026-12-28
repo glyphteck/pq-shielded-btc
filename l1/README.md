@@ -53,6 +53,10 @@ node l1/examples/disposable.mjs
 
 for development, omit `--release` and use the wasm under `debug/`. a browser host can generate a separate `--target web` package and initialize it before passing its namespace to `createBitcoinL1`. a host with an existing wasm build can link the rust library and pass its initialized bindings directly. [javascript guide](js/README.md)
 
+## single-deposit escrow
+
+the [javascript wallet](js/README.md#escrow-host) can bind a REGTEST agreement to authenticated participants. [rust](src/bitcoin_escrow/mod.rs) owns script construction, consent, exact reviewed spends, verification and recovery. the plain native wallet can inspect deposit operations. escrow recovery requires a host that can verify retained account proofs locally.
+
 ## checks
 
 ```sh

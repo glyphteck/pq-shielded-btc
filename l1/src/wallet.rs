@@ -134,6 +134,10 @@ pub struct File {
 pub enum Asset {
     #[serde(rename = "bitcoin-payment")]
     Payment,
+    // A paired chat host can leave recoverable deposit operations here.
+    // A plain chain provider cannot authenticate a counterparty.
+    #[serde(rename = "bitcoin-escrow-funding")]
+    EscrowFunding,
     #[serde(rename = "bitcoin-publication")]
     Publication {
         file: File,
@@ -384,6 +388,10 @@ impl<'a> Wallet<'a> {
     pub fn send(&mut self, approved: &Review) -> Result<Operation> {
         let command = match &approved.terms.asset {
             Asset::Payment => Command::SendPayment,
+            Asset::EscrowFunding => return Err(Failure::coded(
+                "bitcoin/escrow",
+                "fund the reviewed escrow from its authenticated chat wallet",
+            )),
             Asset::Publication { .. } => Command::Publish,
             Asset::Transfer { .. } => Command::SendInscriptionTransfer,
         };

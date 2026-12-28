@@ -110,6 +110,12 @@ impl Wallet<'_> {
                     self.persist(&machine, method, arg.take())?
                 }
                 ("now", []) => now()?.into(),
+                ("escrowChat" | "signEscrowProof" | "verifyEscrowProof", _) => {
+                    return Err(Failure::coded(
+                        "bitcoin/escrow",
+                        "escrow requires an account proof host",
+                    ))
+                }
                 ("randomHex", [length]) => {
                     let mut seed = Zeroizing::new(vec![0; decode(length.take())?]);
                     random(&mut seed)?;

@@ -4,7 +4,12 @@ const networked = [
     'address', 'balance', 'utxos', 'inscriptions',
     'preparePayment', 'prepareInscriptionTransfer', 'preparePublication',
 ];
-const options = ['createWallet', 'operations'];
+export const escrowRequests = Object.freeze([
+    'escrowParticipant', 'offerEscrow', 'acceptEscrow', 'escrows', 'escrow',
+    'prepareEscrowFunding', 'prepareEscrowSettlement', 'settleEscrow',
+]);
+export const escrowReviews = Object.freeze(['fundEscrow', 'approveEscrowSettlement']);
+const options = ['createWallet', 'operations', ...escrowRequests, ...escrowReviews];
 export const BITCOIN_WALLET_METHODS = Object.freeze([
     ...networked, ...options, 'wallets', 'renameWallet', 'burnWallet', 'sendPayment',
     'sendInscriptionTransfer', 'publish', 'resume', 'operation', 'cancelOperation', 'cancelRetirement',

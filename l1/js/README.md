@@ -81,6 +81,19 @@ the `objects` port takes opaque references with `id`, `readKey` and `writeKey`. 
 
 use `wallets()` to reopen existing wallets. `address` reserves a receive index. `utxos`, `balance` and `inscriptions` read chain state. `preparePayment`, `prepareInscriptionTransfer` and `preparePublication` create reviews. after explicit approval pass that same review to `sendPayment`, `sendInscriptionTransfer` or `publish`. inspect `operation(id)` after interruption and use `resume(id)` for a signed operation. see the [wallet lifecycle](../WALLET.md#send-and-recover).
 
+## escrow host
+
+for a single disconnected REGTEST agreement, supply a stable application label and the following host functions to `createBitcoinWallets`. an identity service cannot spend the deposit.
+
+- `escrowChat(chatId)` reads current authenticated membership and returns `{ chatId, selfChatPK, members: [{ chatPK, chatSigningPK }] }`. require canonical 32-byte lowercase hex identities and signing pins. reject a stale account, pending invitation or unavailable roster.
+- `signEscrowProof(commitment)` attests the current member's participant record, consent or funding reference. return a lowercase hex proof. allow only the three scoped application domains. `verifyEscrowProof(pin, proof, commitment)` checks the exact bytes against the authenticated pin locally and returns a boolean. keep signing secrets inside the host. never trust a pin selected by an incoming packet.
+
+each nonpayer calls `escrowParticipant` for a fresh key. the payer calls `offerEscrow` with a named payee and optionally an arbiter. `acceptEscrow` returns each signer's consent. the payer supplies all consents and explicit ordinary inputs to `prepareEscrowFunding` and approves the unchanged review through `fundEscrow`. `escrow({ escrowId })` returns a signed funding reference that others import with `escrow({ escrowId, funding })`.
+
+`prepareEscrowSettlement` reviews a release, refund or timeout. `approveEscrowSettlement` issues an irrevocable signature. `settleEscrow` combines the local signature and one other signature, or only the payer's for timeout. the cooperative threshold is two, including when an arbiter is present. the block height opens payer recovery without invalidating existing cooperative signatures. the wallet checks payouts and fees. the script cannot enforce the parties' private service conditions.
+
+the wallet and account both sign consent and the payer's funding reference. the reference and signed deposit become durable together before relay. preserve the encrypted store for `escrows({})` and post-chat recovery. inspect deposit operations before resuming signed funding. retry verifies retained proofs with the earlier pins and needs no new account signature or chat lookup. after an interrupted settlement, invoke the same action with the same agreement id to recover the retained bytes. wait for a verified, confirmed spend. distinct deposits cannot provide atomic pooled settlement.
+
 ## additional hosts
 
 - [store](store.js) exposes `createBitcoinStore(bindings, options, maxObjectBytes, application)` for hosts that unlock the encrypted store separately from the rest of the wallet.

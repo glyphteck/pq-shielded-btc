@@ -1,3 +1,4 @@
+import { escrowRequests, escrowReviews } from './actions.js';
 import { fromHex, toHex } from './bytes.js';
 import { bitcoinSignature } from './engine.js';
 
@@ -15,6 +16,7 @@ const failure = (code, message) => Object.assign(new Error(message), { code: `bi
 // One remotely committed manifest owns wallets, reservations and signed work.
 // Immutable encrypted blobs carry bytes; local caches have no spending authority.
 export function createBitcoinWallets(runtime, {
+    escrowChat, signEscrowProof, verifyEscrowProof,
     uid, store, createKeys = runtime.createBitcoinKeys, createWallet = runtime.createBitcoinWallet,
     createChain, providers, fetcher, admission, isCurrent = () => true,
 }) {
@@ -51,6 +53,14 @@ export function createBitcoinWallets(runtime, {
         const yieldWork = createWorkYield();
         function release() { if (keys) { closeKeys(keys); keys = null; } }
         const effects = {
+            async escrowChat(chatId) {
+                if (!escrowChat || !signEscrowProof || !verifyEscrowProof || !runtime.application) {
+                    throw failure('escrow', 'escrow identity unavailable');
+                }
+                return { ...await escrowChat(chatId), application: runtime.application };
+            },
+            signEscrowProof: commitment => signEscrowProof(commitment),
+            verifyEscrowProof: (pin, proof, commitment) => verifyEscrowProof(pin, proof, commitment),
             read: () => store.read(),
             useChain(network) { ports.chain = chainFor(network); },
             async openKeys(entropy, network) {
@@ -124,6 +134,8 @@ export function createBitcoinWallets(runtime, {
             bitcoinInventoryRule('payloadSize', bytes.byteLength);
             return command('preparePublication', { request: { ...fields, dataHex: toHex(bytes) } });
         },
+        ...Object.fromEntries(escrowRequests.map(method => [method, request => command(method, { request })])),
+        ...Object.fromEntries(escrowReviews.map(method => [method, review => command(method, { review })])),
         sendPayment: review => command('sendPayment', { review }),
         sendInscriptionTransfer: review => command('sendInscriptionTransfer', { review }),
         publish: review => command('publish', { review }),

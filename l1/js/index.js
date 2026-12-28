@@ -34,7 +34,7 @@ export function createBitcoinL1(bindings, {
 } = {}) {
     if (application !== undefined && typeof application !== 'string') throw new Error('invalid bitcoin application');
     const runtime = Object.freeze({
-        esplora, ord, createWorkYield,
+        esplora, ord, createWorkYield, application,
         bitcoinInventoryRule: (command, input) => bindings.bitcoin_inventory_rule(command, input),
         runBitcoinInventory: (command, input, dispatch) => runBitcoinInventory(bindings, command, input, dispatch),
         runBitcoinSigner: (command, input, effects) => runBitcoinSigner(bindings, command, input, effects),

@@ -195,6 +195,7 @@ pub(crate) fn conflict(v: &Value) -> Result<()> {
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Kind {
     Payment,
+    EscrowFunding,
     Publication,
     InscriptionTransfer,
 }

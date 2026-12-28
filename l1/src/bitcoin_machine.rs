@@ -76,7 +76,9 @@ impl Machine {
                 | Command::RevealFunding => {
                     crate::bitcoin_publication::run(&io, command, &input).await
                 }
-                Command::PreparePayment
+                cmd if cmd.escrow() => crate::bitcoin_escrow::run(&io, cmd, &input).await,
+                Command::FundEscrow
+                | Command::PreparePayment
                 | Command::PreparePublication
                 | Command::PrepareInscriptionTransfer
                 | Command::SendPayment

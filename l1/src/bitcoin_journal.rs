@@ -14,7 +14,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-const REVIEW_MS: u64 = 15 * 60_000;
+pub(crate) const REVIEW_MS: u64 = 15 * 60_000;
 fn public(op: &Operation) -> Value {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -41,14 +41,16 @@ fn public(op: &Operation) -> Value {
         conflict_proof: op.conflict_proof.as_ref()
     })
 }
-fn kind(cmd: Command) -> Kind {
-    match cmd {
+fn kind(cmd: Command) -> Result<Kind> {
+    Ok(match cmd {
+        Command::FundEscrow => Kind::EscrowFunding,
         Command::PreparePublication | Command::Publish => Kind::Publication,
         Command::PrepareInscriptionTransfer | Command::SendInscriptionTransfer => {
             Kind::InscriptionTransfer
         }
-        _ => Kind::Payment,
-    }
+        Command::PreparePayment | Command::SendPayment => Kind::Payment,
+        _ => return Err(Failure::coded("bitcoin/input", "explicit operation type required")),
+    })
 }
 // A host bound to a single network also scopes local reads and mutations,
 // which never visit the chain provider's network guard.
@@ -110,6 +112,8 @@ struct ReviewedInput<'a> {
 enum ReviewedAsset<'a> {
     #[serde(rename = "bitcoin-payment")]
     Payment,
+    #[serde(rename = "bitcoin-escrow-funding")]
+    Escrow { escrow: &'a Value },
     #[serde(rename = "bitcoin-publication")]
     Publication {
         file: ReviewedFile<'a>,
@@ -186,7 +190,11 @@ fn review(op: &Operation, pack: &Value, pk: &Value, created: u64, asset: &Value)
         "bitcoin/package",
         "bitcoin review identity changed",
     )?;
-    if kind == Kind::Publication {
+    if kind == Kind::EscrowFunding {
+        r.asset = ReviewedAsset::Escrow {
+            escrow: &op.review["escrow"],
+        };
+    } else if kind == Kind::Publication {
         let i = &pack["inscriptionPlan"];
         check(
             &i["network"] == net
@@ -242,7 +250,7 @@ fn bind_review(op: &Operation, pack: &Value, pk: &Value) -> Result<()> {
         "bitcoin package differs from its review",
     )
 }
-async fn prepare(h: &Host, k: Kind, a: &Value) -> Result<Value> {
+pub(crate) async fn prepare(h: &Host, k: Kind, a: &Value) -> Result<Value> {
     let key = text(&a["walletId"]);
     let net = inv::network(&a["network"])?;
     let id = if a["operationId"].is_null() || a["operationId"] == "" {
@@ -367,6 +375,9 @@ async fn prepare(h: &Host, k: Kind, a: &Value) -> Result<Value> {
     };
     let created = number(&h.call("now", json!([])).await)
         .ok_or_else(|| Failure::new("bitcoin clock unavailable"))?;
+    if k == Kind::EscrowFunding {
+        op.review["escrow"] = a["escrow"].clone();
+    }
     let r = review(&op, &pack, &pk, created, &a["inscriptionId"])?;
     op.review = r.clone();
     if k == Kind::Publication {
@@ -387,6 +398,9 @@ async fn prepare(h: &Host, k: Kind, a: &Value) -> Result<Value> {
         available(&next, &op, "bitcoin outputs already reserved")?;
         next["wallets"][&key]["issued"][&net]["change"] =
             inv::issue(current.issued[net.as_str()].change)?.into();
+        if k == Kind::EscrowFunding {
+            crate::bitcoin_escrow::reserve(&mut next, &op)?;
+        }
         next["operations"][text(&id)] = json!(op);
         Ok(next)
     })
@@ -485,6 +499,11 @@ async fn record(
     proof: Value,
     blobs: Value,
 ) -> Result<Operation> {
+    let deposit = if state == State::Signed && op.kind == Kind::EscrowFunding {
+        Some(crate::bitcoin_escrow::authorize_deposit(h, op, text(&receipt["txid"])).await?)
+    } else {
+        None
+    };
     let reviewed = op.clone();
     let id = &op.id;
     let uid = &op.review["uid"];
@@ -502,6 +521,9 @@ async fn record(
                     "bitcoin review changed",
                 )?;
                 available(&next, &current, "bitcoin outputs already reserved")?;
+                if let Some(deposit) = &deposit {
+                    deposit.pin(&mut next)?;
+                }
             } else {
                 check(
                     current == reviewed,
@@ -553,7 +575,7 @@ pub(crate) async fn observed(h: &Host, tx: &SignedTx, mismatch: &'static str) ->
     }
     Ok(status)
 }
-async fn broadcast(h: &Host, tx: &SignedTx, reveal: bool) -> Result<()> {
+pub(crate) async fn broadcast(h: &Host, tx: &SignedTx, reveal: bool) -> Result<()> {
     let reply = h.call("broadcastAttempt", json!([tx.hex])).await;
     if reply.get("txid").is_some_and(|id| id == &tx.txid) {
         return Ok(());
@@ -595,6 +617,9 @@ async fn resume(h: &Host, mut op: Operation, pk: &Value) -> Result<Value> {
     h.call("closeKeys", json!([])).await;
     let commit = &txs.commit;
     let final_tx = txs.final_tx();
+    if op.kind == Kind::EscrowFunding {
+        crate::bitcoin_escrow::verify_resume(h, &op, &commit.txid).await?;
+    }
     let observation = observed(h, final_tx, "published bitcoin bytes changed").await;
     if let Some(status) = observation.as_ref().ok().filter(|s| s["confirmed"] == true) {
         funding::observe(h, &op.network, &op.review["chain"]).await?;
@@ -677,7 +702,7 @@ pub async fn run(h: &Host, cmd: Command, a: &Value) -> Result<Value> {
             "bitcoin operation input required",
         )?;
         request["uid"] = a["uid"].clone();
-        return prepare(h, kind(cmd), &request).await;
+        return prepare(h, kind(cmd)?, &request).await;
     }
     let uid = &a["uid"];
     let id = text(&a["operationId"]);
@@ -731,7 +756,7 @@ pub async fn run(h: &Host, cmd: Command, a: &Value) -> Result<Value> {
     }
     if submit {
         check(
-            op.kind == kind(cmd) && a["review"] == op.review,
+            op.kind == kind(cmd)? && a["review"] == op.review,
             "bitcoin/review",
             "bitcoin review changed",
         )?;
@@ -770,6 +795,9 @@ pub async fn run(h: &Host, cmd: Command, a: &Value) -> Result<Value> {
     funding::unspent(h, &inputs).await?;
     funding::observe(h, net, &op.review["chain"]).await?;
     funding::admit(h, &inputs, op.kind, &pack["plan"]).await?;
+    if op.kind == Kind::EscrowFunding {
+        crate::bitcoin_escrow::admit_funding(h, &op).await?;
+    }
     let txs = signed(h, &op, &pack, &pk, true).await?;
     h.call("closeKeys", json!([])).await;
     let mut blobs = json!({});

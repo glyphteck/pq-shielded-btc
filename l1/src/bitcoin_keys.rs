@@ -1,4 +1,4 @@
-//! BIP86 account zero and the separate hardened, operation-specific publication key.
+//! BIP86 account zero and separate hardened publication and escrow branches.
 use crate::{derive, public, taproot_signer, HARD};
 use bip32::XPrv;
 use k256::schnorr::SigningKey;
@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 pub struct DirectKeys {
     branches: [XPrv; 2],
     inscriptions: XPrv,
+    escrow: XPrv,
     publication: Sha256,
 }
 impl DirectKeys {
@@ -33,6 +34,7 @@ impl DirectKeys {
         Some(Self {
             branches: [derive(&account, &[0])?, derive(&account, &[1])?],
             inscriptions: derive(&root, &[8797556 | HARD, coin | HARD, HARD])?,
+            escrow: derive(&root, &[8797557 | HARD, coin | HARD, HARD])?,
             publication: Sha256::new()
                 .chain_update(application.as_bytes())
                 .chain_update(b"-bitcoin-publication-key-v1:")
@@ -57,13 +59,21 @@ impl DirectKeys {
             .clone()
             .chain_update(&*operation)
             .finalize();
+        Self::scoped(&self.inscriptions, &digest)
+    }
+    fn scoped(branch: &XPrv, digest: &[u8]) -> Option<XPrv> {
         digest
             .as_chunks::<4>()
             .0
             .iter()
-            .try_fold(self.inscriptions.clone(), |key, &chunk| {
+            .try_fold(branch.clone(), |key, &chunk| {
                 derive(&key, &[u32::from_be_bytes(chunk) | HARD])
             })
+    }
+    pub(crate) fn escrow_signer(&self, path: &[u8; 32]) -> Option<SigningKey> {
+        let key = Self::scoped(&self.escrow, path)?;
+        let secret = Zeroizing::new(key.private_key().to_bytes());
+        SigningKey::from_bytes(&secret).ok()
     }
     pub fn address_pk(&self, change: u32, index: u32) -> Option<[u8; 33]> {
         Some(public(&self.address(change, index)?))
