@@ -16,7 +16,9 @@ the wallet separately checks the opening state and backing. each [wallet process
 
 [SHRINCSnet](https://shrincsnet.com/) restarted on december 23, 2026. the [new chain](https://github.com/shrincsnet/web/pull/24) uses network magic `792cf696` and activates [Hashstone](https://github.com/bitcoin-hashstone/bitcoin/pull/7) at height one. P2MR removes the key path. tapscript leaf `0xc2` selects a signature scheme by key length. the [wallet](src/p2mr.rs) chooses a 48-byte SHRINCS key, a single leaf and stateless signing. the program witness for shared bitcoin remains local to this project.
 
-with python 3.12+, cargo, git and a C++20 compiler, run these commands from the project root. the first downloads [pinned test answers](../RESEARCH.md#signature-compatibility) and the node source. it builds a small verification program from the same C++ code the node uses. the second reads stored public transactions. after fetching dependencies, the block reader needs no network, signing key, prover or bitcoin node.
+for [bip 360 output and address checks](../RESEARCH.md#signature-compatibility) alone, run `python3 research/run.py addresses` from the project root. it needs python 3.12+ and two pinned public data files. it starts no node and needs no compiler.
+
+with python 3.12+, cargo, git and a C++20 compiler, run these commands from the project root. the first checks the wallet's output encoding and downloads [pinned test answers](../RESEARCH.md#signature-compatibility) and the node source. it builds a small verification program from the same C++ code the node uses. the second reads stored public transactions. after fetching dependencies, the block reader needs no network, signing key, prover or bitcoin node.
 
 ```sh
 python3 research/run.py vectors
@@ -60,7 +62,7 @@ the [reader](src/shrincsnet.rs) checks heights, linked headers within each inter
 
 ## run the optional build
 
-from the project root, use rust with cargo, python 3.12 or later, a C++20 toolchain, cmake 3.22 or later, ninja, git and [core's build dependencies](https://github.com/bitcoin/bitcoin/blob/f3136990412781b6d7e95ee34d405712fe6559a8/doc/dependencies.md) including boost. set `CMAKE_PREFIX_PATH` if boost is outside the default search paths. initial builds fetch pinned public dependencies. limit `CARGO_BUILD_JOBS` and `RAYON_NUM_THREADS` on small machines.
+from the project root, use rust with cargo, python 3.12 or later, a C++20 toolchain, cmake 3.22 or later, ninja or a generator selected with `CMAKE_GENERATOR`, git and [core's build dependencies](https://github.com/bitcoin/bitcoin/blob/f3136990412781b6d7e95ee34d405712fe6559a8/doc/dependencies.md) including boost. set `CMAKE_PREFIX_PATH` if boost is outside the default search paths. initial builds fetch pinned public dependencies. limit `CARGO_BUILD_JOBS` and `RAYON_NUM_THREADS` on small machines.
 
 ```sh
 python3 research/run.py replay research/fixtures/funded-regtest.json
@@ -78,19 +80,94 @@ python3 research/run.py images
 python3 research/run.py create research/tests/rounds/receive.json ./my-payments.json
 ```
 
-`images` prints the two identifiers for comparison with the reviewed [wallet pins](programs/images.json). `create` requires both matches and an unused output filename. [the installer](tools.py) verifies the [RISC Zero rust compiler](https://github.com/risc0/rust/releases/tag/r0.1.97.0) and [local prover](https://github.com/risc0/risc0/releases/tag/v3.2.0) archives with SHA-256 before extraction in the target directory. the tool pins cover apple silicon macOS and linux x86-64. the reference run used apple silicon. the [guest build](tools.py) uses the research workspace lock and a stripped profile with remapped paths. five local builds through four path lengths produced byte-identical guest executables and matching image IDs. linux has not been exercised here. rust 1.98.1 on macOS reports a future compatibility warning for `block 0.1.6`, a dependency of `metal`. the prover runs locally. creation checks mempool admission before mining, restarts for recovery and replays on a new node before writing the fixture.
+[the installer](tools.py) checks the pinned [RISC Zero compiler](https://github.com/risc0/rust/releases/tag/r0.1.97.0) and [local prover](https://github.com/risc0/risc0/releases/tag/v3.2.0) archives before extraction. the prover runs locally. creation needs an unused output filename, checks mempool admission before mining, restarts for recovery and replays on a new node before writing the fixture.
+
+### reproduce the two programs
+
+`images` checks both complete executable files and the original [wallet image IDs](programs/images.json). a mismatch stops the command. the node’s verification rule is unchanged. the program uses the research workspace lock, a stripped guest profile and remapped paths.
+
+| guest | bytes | SHA-256 of the stripped ELF |
+| --- | ---: | --- |
+| pool | 117,676 | `f65e96ff14455de74d2ed32c3512efd9db7428b8dccbe18d61d07bf01949de30` |
+| split | 93,452 | `c9e1623dc90fbadec58e2da2a8dee241f638f247e0349aab26656e408cfce8f4` |
+
+the reference build used apple silicon. five builds through four path lengths produced identical files. a linux x86-64 build using only the native distribution gave two different images. the target libraries differed, and [Cargo includes the host name in build metadata](https://github.com/rust-lang/cargo/blob/c980f4866141969fab6254a680546a277789d6f0/src/cargo/core/compiler/build_runner/compilation_files.rs#L843-L845) for build scripts and procedural macros.
+
+the [linux build](tools.py) uses the same RV32 libraries as the reference build. it compiles a dedicated Cargo from the matching upstream source archive and normalizes that one metadata label for this guest build. the linux compiler, linker, tool architecture and prover stay native. no system tool is changed. a clean linux reproduction gave the same two files and passed both image checks. the first run needs host rust, the pinned archives, registry dependencies, disk space and time to compile Cargo. subsequent runs reuse that local tool. see [Cargo issue 13922](https://github.com/rust-lang/cargo/issues/13922).
+
+on december 27, a linux x86-64 run of `images` took 623.31 seconds with the dedicated Cargo build and local dependency archives. a second run in the same directory took 0.93 seconds with no recompilation. both files matched the hashes above and the pinned wallet identifiers. these are build timings. a new payment requires separate proving work.
+
+rust 1.98.1 on macOS reports a future compatibility warning for `block 0.1.6`, a dependency of `metal`.
+
+### compare personal signatures
+
+the [comparison](src/p2mr/comparison.rs) spends two independent coins on the same research node. each has its own key. the first uses the pool wallet's 5,777-byte stateless signature. the second uses one 548-byte first-leaf signature. both transactions pay the same type of fresh personal output. the reader verifies the exact branch, signature, fee and unspent output.
+
+```sh
+python3 research/run.py check-signatures research/fixtures/signatures.json
+python3 research/run.py signatures ./my-signatures.json
+```
+
+| [recorded spend](fixtures/signatures.json) | signature bytes | transaction vB | fee at 2 sats/vB |
+| --- | ---: | ---: | ---: |
+| stateless | 5,777 | 1,553 | 3,106 sats |
+| first leaf of a new key | 548 | 246 | 492 sats |
+
+the second transaction saves 2,614 sats. these are individual personal spends under the optional node rules. they exclude funding, pool proofs and future key rotation.
+
+**would a dedicated single-key output save much?** the [december mailing list comparison](https://groups.google.com/g/bitcoindev/c/GbssgboCXTI/m/1Neg2hveCAAJ) considers putting just the key and signature in the witness. the [byte check](../tests/public_recordings.py) measures 5,834 and 605 witness bytes for our two single-leaf inputs. encoding just those keys and signatures would take 5,830 and 601 bytes. with everything else held fixed that saves 1 vB per input. the dedicated output is only a size comparison. both recorded spends use P2MR.
+
+the first command checks the installed recording. the second signs two fresh regtest transactions. neither runs a pool prover. the signing process saves a decision bound to the mode, transaction and previous output before reporting success. a reopened wallet must reproduce the same bytes and refuse a different destination. protect the live record independently. simultaneous rollback or duplication of the seed and decision record is outside this model. there is no multi-use stateful signer in the funded wallet.
 
 ### choose a payment history
+
+check costs first with `python3 research/run.py quote research/tests/rounds/consolidate.json`. this [local fee quote](../REPRODUCING.md#check-fees-before-proving) builds the rust client only. it reports the proof and signature counts, separates fees charged to the pool from total miner fees and checks the least affordable combination of payment ranges. on december 28 the CLI matched the fees, signatures and proofs of all three saved pool recordings. the first quote took 19.41 seconds including 19.24 seconds rebuilding the host. the two smaller plans took 0.28 and 0.24 seconds with that binary.
 
 the [receive plan](tests/rounds/receive.json) runs a pool on its own. one wallet pays another, then goes offline. the recipient returns after a restart and withdraws. the [funded plan](tests/rounds/funded.json) adds more deposits, forwarding, a public payout during a private transfer and a separate two-claim payment. edit your own local plan to choose a different history. replay reads only the blocks.
 
 - each entry in `deposits` funds a named wallet. the amounts can differ. the pool pays proof fees from its balance.
-- `payments` run in order. a wallet spends its one or two notes, pays the fee and any `withdrawal_sats`, then samples an amount between `min_sats` and `max_sats` inclusive and keeps the change. the plan must leave enough money for every later step across the whole range.
+- `payments` run in order. each names a `from` wallet and a list of `recipients`. each recipient has a `to` name and a `range` with inclusive `min_sats` and `max_sats`. a wallet spends its one or two notes and pays the fee and any `withdrawal_sats`. for one recipient it samples an amount and keeps positive change. the plan must leave enough for later steps across the whole range.
+- the [paired plan](tests/rounds/paired.json) pays two distinct recipients in one state update. both amounts and the input balance must be known exactly. the amounts must use the entire remaining value after the fee and any public withdrawal. this uses the same two encrypted note slots and the same program. one payer supplies both payments.
 - `withdrawals` lists the wallets that return after a restart to collect their balances. the pool must retain enough backing for a spendable bitcoin output.
+- a returning wallet can have [more than two incoming notes](tests/rounds/consolidate.json). before a payment or withdrawal, the wallet combines the two largest notes into one private note and a padded delivery until two inputs remain. each merge costs one additional pool fee and creates a visible pool update with no public payout. the runner refuses a plan that cannot cover all those fees, the final spend and any required non-dust outputs.
 - include `split` to run a separate payment alongside the pool. its proof program has two claims. `first_claim_sats` allocates the first. the second receives the remainder after funding and issuance fees.
 - anyone who can read a plan knows its routes and ranges. setting both endpoints equal makes an amount reproducible and reveals it to the coordinator. only the payer's wallet chooses the exact amount when the range has multiple values.
 
+to scan the [pool](src/funded.rs) on a separate device, call `IncomingView::export_for_scanner(&owner_backup)?` on the spending device. protect the returned secret with the existing encrypted backup mechanism. give the scanner only that new backup. `IncomingView::from_backup(&view_backup)?` opens it and rejects the spending backup.
+
+run `let (receipt, pool) = round.verified()?` once. `pool.incoming_history(&view)?` includes deposits, change and previously spent notes. the separate split program has no such view.
+
+before collection, use `let pool = round.pool_at(height, hash)?` with a block hash you trust independently. this replays just that prefix, even if later blocks are present in the recording. it returns a view of the pool at that point. the suffix and final accounting remain unchecked. the [restart test](tests/rounds/funded.rs) also checks that an in-memory checkpoint can resume after a rollback to the block before the first payment.
+
+to let someone track spends too, the owner can call `pool.export_tracking(&owner_backup)?`. this gives away the links between each existing receipt and its spend. protect those bytes as a separate authenticated, encrypted backup. the scanner calls `pool.tracked_balance(&view, &grant)?` against the selected history. it refuses incomplete coverage, another pool, a changed prefix or a new receipt. [what a viewing key reveals](../BOUNDARIES.md#incoming-history)
+
 keep the saved block file within the [reader’s 16 MiB limit](../regtest/src/round.rs). for a larger recovery exercise, use [the scale runner](#exercise-a-larger-pool). if interrupted, repeat the same command with the same plan and output path. the runner reuses the original funding and completed work. keep the [disposable wallet state](../BOUNDARIES.md#backup-requirements) private. the local account has access to the unlock files.
+
+to price a different plan, use `quote`. to make new payments, use `create` with a fresh output path. [creation](../regtest/src/round.rs) already imports the resulting blocks on a separate disconnected node, checks the proofs and reconciles the fees before saving. use `replay` for a saved file. it reads the existing evidence without generating new proofs.
+
+```sh
+python3 research/run.py quote research/tests/rounds/paired.json
+python3 research/run.py quote research/tests/rounds/consolidate.json
+```
+
+### replay the smaller pools
+
+use `examples/budget.py` to read public amounts and transaction sizes with python alone. use `research/run.py replay` for the [node and wallet checks](PROTOCOL.md#what-the-sample-programs-check). both commands read the same file.
+
+```sh
+python3 -IB examples/budget.py --round research/fixtures/funded-paired.json
+python3 research/run.py replay research/fixtures/funded-paired.json
+python3 -IB examples/budget.py --round research/fixtures/funded-consolidate.json
+python3 research/run.py replay research/fixtures/funded-consolidate.json
+```
+
+**one update, two payees.** the [recording](fixtures/funded-paired.json) has 105 blocks. a 3,136,000 sat deposit funded one update and a later withdrawal. each cost 136,000 sats. anyone can see the withdrawal of 1,864,000 sats and the 1,000,000 sats still in the pool. knowing from the [plan](tests/rounds/paired.json) that one payee withdrew their entire note and the other kept theirs reveals both amounts. the proofs check the wallet rules. they cannot hide what the public totals and those assumptions already imply.
+
+the opening cost 14,418 sats. the final spend cost 3,106 sats. the four transactions totalled 126,157 vB and 289,524 sats, with two personal signatures and two proofs. in a one-core cloud run, creation took 3,700.64 seconds including the internal replay. a fresh replay from the saved file took 16.75 seconds.
+
+**three receipts and one withdrawal.** the [second recording](fixtures/funded-consolidate.json) contains 108 blocks. the [plan](tests/rounds/consolidate.json) sends 400,000 sats three times. the recipient restarts with three notes. one merge makes it possible to withdraw using the two-input rule. the merge and withdrawal each cost 136,000 sats, leaving a visible payout of 928,000 sats before collection. the pool retains 1,392,000 sats. a reader sees four updates without a payout. the plan tells us which one was a merge.
+
+the seven transactions totalled 302,170 vB and 697,524 sats, with two signatures and five proofs. creation took 10,083.95 seconds on one cloud core. replay from the saved file took 16.77 seconds. [the same accounting tests](../tests/public_recordings.py) check both recordings without starting the node.
 
 ## exercise a larger pool
 
@@ -116,6 +193,17 @@ the source descends from [bitcoin core 32.99 at f313699](https://github.com/bitc
 we compared the prepared source to all 3,448 files and links in the pinned archive, including executable modes. only the nine files in the local patch differed. the patch links the [proof verifier](verifier/src/lib.rs), adds local relay policy and restricts the distinct executable to disconnected regtest. the verifier's normal rust dependency graph contains 138 packages including the verifier. this includes the pinned zkVM library used for recursive verification. the BDK wallet, proving client, guest compiler and payment logic stay outside that graph. see the [shared research lockfile](Cargo.lock), [bitcoin MIT license](COPYING-bitcoin) and [notices](../NOTICE).
 
 ## how the recorded payments worked
+
+for an independent fee breakdown without a node or prover, run the [public reader](../examples/budget.py) from the repository root.
+
+```sh
+python3 -B examples/budget.py --round research/fixtures/funded-regtest.json
+python3 -B examples/budget.py --round research/fixtures/signatures.json
+```
+
+it checks the block links, witness commitments, single-leaf P2MR openings, program image and state locks. it follows each program outpoint and counts the bytes and miner fees. an internal pool update might pay two recipients, move change or merge notes. the reader cannot tell which. use the [research node](#run-the-optional-build) to validate the signatures and proofs.
+
+**what the blocks disclose.** in the original recording anyone can read four deposits of 4,136,000 sats, withdrawals of 1,000,000 and 3,097,443 sats before personal collection fees, and 11,630,557 sats left in the pool. the difference of 816,000 sats paid for six updates. a withdrawal is visible even when the same update includes an encrypted payment. these figures alone do not tell the reader how many recipients each internal update paid.
 
 the amounts and roles below describe the original [public fixture](fixtures/funded-regtest.json). the replay groups pool spends by whether a public payout is present. the wallet instructions tell us which payment was forwarded.
 
@@ -182,7 +270,7 @@ on the same machine, the median verification took **18.079 ms** and the slowest 
 
 ## why the costs differ
 
-the [stock round](../RECEIPT.md) publishes two aggregate proofs and six withdrawals across sixteen carriers. the research pool uses a new proof per update and remains funded after the last withdrawal. [witness pricing](https://github.com/bitcoin/bips/blob/master/bip-0141.mediawiki#transaction-size-calculations) charges fewer weight units per byte than ordinary output data. the proof systems and settlement rules also differ.
+the [stock baseline](../RECEIPT.md) publishes two payment aggregates and one withdrawal aggregate across 168 P2WSH pieces. it pays four recipients. the research pool uses a new proof per update and remains funded after the last withdrawal. [witness pricing](https://github.com/bitcoin/bips/blob/master/bip-0141.mediawiki#transaction-size-calculations) charges fewer weight units per byte than ordinary output data. the proof systems and settlement rules also differ.
 
 [compare the settlement assumptions](../CONSENSUS.md#cost-of-entry). the main benefit of this rule is enforcing private accounting against a shared bitcoin balance.
 

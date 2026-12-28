@@ -1,4 +1,4 @@
-//! One disposable, disconnected HashCover node. There is no caller-supplied RPC endpoint.
+//! One disposable, disconnected node. There is no caller-supplied RPC endpoint.
 use anyhow::{Context, Result, bail, ensure};
 use bitcoin::{
     Address, Block, BlockHash, Network, Transaction, Txid, blockdata::constants::genesis_block,
@@ -33,6 +33,7 @@ pub struct Node {
 
 #[derive(Deserialize)]
 struct NetworkInfo {
+    subversion: String,
     networkactive: bool,
     connections: usize,
 }
@@ -45,6 +46,16 @@ struct Admission {
 }
 
 impl Node {
+    pub fn require_stock(&self) -> Result<()> {
+        let info: NetworkInfo = self.call("getnetworkinfo", [(); 0])?;
+        ensure!(
+            info.subversion.starts_with("/Satoshi:"),
+            "expected stock bitcoin core"
+        );
+        ensure!(!info.networkactive && info.connections == 0);
+        Ok(())
+    }
+
     pub fn start() -> Result<Self> {
         Self::launch("bitcoind")
     }

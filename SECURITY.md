@@ -1,6 +1,6 @@
 # security and responsible reporting
 
-the l1 wallet and changes to the included node have not been independently audited. the ordinary wallet can produce live bitcoin transactions. use isolated regtest for evaluation. the proof and shielded payment experiments are for disconnected regtest only. use disposable keys and test value. never send real bitcoin to a script produced by either demonstration. the [security boundaries](BOUNDARIES.md) describe what the stock experiment verifies. the [research node](research/README.md) uses different consensus rules.
+the l1 wallet and the changes to the included node have not been independently audited. the ordinary wallet can produce live bitcoin transactions. use isolated regtest for evaluation. the optional signet workflow reads public blocks and can prepare signed test transactions. it never broadcasts automatically. the research rules run only on disconnected regtest. **use disposable keys and test value. never send real bitcoin to an experimental script.** see the [security boundaries](BOUNDARIES.md) and [research node](research/README.md).
 
 ## private reports
 

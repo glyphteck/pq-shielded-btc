@@ -1,0 +1,23 @@
+{
+  "wallets": [
+    { "name": "alice", "deposit_sats": 1000000 },
+    { "name": "bob", "deposit_sats": 1000000 },
+    { "name": "charlie", "deposit_sats": 0 },
+    { "name": "dana", "deposit_sats": 0 },
+    { "name": "eli", "deposit_sats": 0 },
+    { "name": "fran", "deposit_sats": 0 },
+    { "name": "grace", "deposit_sats": 0 },
+    { "name": "henry", "deposit_sats": 0 }
+  ],
+  "refunds": [],
+  "publisher": "direct",
+  "carrier": "p2wsh",
+  "padding": "bucket",
+  "proof": "compact",
+  "deposit": "encrypted",
+  "delivery": "payment",
+  "minimum_groups": { "deposits": 2, "transfers": 2, "withdrawals": 4 },
+  "windows": [2, 4, 2],
+  "withdrawals": 8,
+  "publication_bytes": 524288
+}

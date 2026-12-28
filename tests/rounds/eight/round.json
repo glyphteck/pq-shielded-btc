@@ -1,0 +1,23 @@
+{
+  "wallets": [
+    { "name": "alice", "deposit_sats": 250000 },
+    { "name": "bob", "deposit_sats": 250000 },
+    { "name": "charlie", "deposit_sats": 250000 },
+    { "name": "dana", "deposit_sats": 250000 },
+    { "name": "eli", "deposit_sats": 250000 },
+    { "name": "fran", "deposit_sats": 250000 },
+    { "name": "grace", "deposit_sats": 250000 },
+    { "name": "henry", "deposit_sats": 250000 }
+  ],
+  "refunds": [],
+  "publisher": "direct",
+  "carrier": "taproot",
+  "padding": "bucket",
+  "proof": "compact",
+  "deposit": "encrypted",
+  "delivery": "payment",
+  "minimum_groups": { "deposits": 8, "transfers": 8, "withdrawals": 4 },
+  "windows": [8],
+  "withdrawals": 8,
+  "publication_bytes": 229376
+}

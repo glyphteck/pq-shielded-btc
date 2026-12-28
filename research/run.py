@@ -2,6 +2,7 @@
 
 import argparse
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -68,7 +69,7 @@ def node():
     cargo("glyphteck-verifier")
     release = TARGET / "release"
     subprocess.run(
-        ["cmake", "-S", source, "-B", build, "-G", "Ninja",
+        ["cmake", "-S", source, "-B", build, "-G", os.environ.get("CMAKE_GENERATOR", "Ninja"),
          "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_FLAGS_RELEASE=-O1",
          f"-DGLYPHTECK_PROOF_LIBRARY={release / 'libglyphteck_verifier.a'}",
          "-DENABLE_WALLET=OFF", "-DENABLE_IPC=OFF", "-DBUILD_TESTS=OFF",
@@ -88,7 +89,58 @@ def node():
     return binary
 
 
+def address_vectors():
+    """Check public tree, output and address data with the bundled Core readers."""
+    import sys
+    sys.path.insert(0, str(ROOT.parent / "bitcoin/test/functional"))
+    from test_framework.script import CScript, OP_2, taproot_tree_helper
+    from test_framework.segwit_addr import encode_segwit_address
+
+    def scripts(node):
+        if isinstance(node, list):
+            return [scripts(child) for child in node]
+        return node["id"], bytes.fromhex(node["script"]), node["leafVersion"]
+
+    source = "https://raw.githubusercontent.com/bitcoin/bips/79c931ea252c154f3afee2e2ca2c174f329e97cc/bip-0360/ref-impl/common/tests/data"
+    tables = [
+        ("p2mr_construction.json", "6d14251b5812b8c1c990f473db8014aeda892bbbd7fa91659fab116e0e05cdf5"),
+        ("p2mr_pqc_construction.json", "a576c784a52dcd0cf93437c2783dffd34a622cff2c4dfbc61d319eeccc16f758"),
+    ]
+    outputs = []
+    rejected = 0
+    for filename, digest in tables:
+        path = dependency(f"bip360-{digest}.json", f"{source}/{filename}", digest)
+        cases = json.loads(path.read_bytes())
+        if cases["version"] != 1:
+            raise ValueError("unexpected address vector version")
+        for case in cases["test_vectors"]:
+            given, expected = case["given"], case["expected"]
+            tree = given.get("scriptTree")
+            if given.get("internalPubkey") is not None or tree is None:
+                if not expected.get("error"):
+                    raise ValueError(f"unexpected construction result for {case['id']}")
+                rejected += 1
+                continue
+            leaves, root = taproot_tree_helper([scripts(tree)])
+            parts = case["intermediary"]
+            paths = [(bytes([v | 1]) + path).hex() for _, v, _, path, _ in leaves]
+            script = CScript([OP_2, root]).hex()
+            address = encode_segwit_address("bc", 2, root)
+            if (root.hex() != parts["merkleRoot"]
+                    or [leaf.hex() for *_, leaf in leaves] != parts["leafHashes"]
+                    or paths != expected["scriptPathControlBlocks"]
+                    or script != expected["scriptPubKey"]
+                    or address != expected["bip350Address"]):
+                raise ValueError(f"wrong address data for {case['id']}")
+            outputs.append({"root": root.hex(), "script": script, "address": address})
+    if (len(outputs), rejected) != (14, 3):
+        raise ValueError("incomplete BIP 360 tables")
+    print(f"BIP 360   {len(outputs)} output constructions   {rejected} invalid inputs   checked")
+    return outputs
+
+
 def vectors():
+    addresses = address_vectors()
     # Data only. The two upstream CSV digests come from signatures_valid.csv.fp
     # at the corresponding revisions of SHRINCS/shrincs-bip.
     notes = "https://raw.githubusercontent.com/anthropics/crypto-notes/a9d52cd52f439085d5bcb306a8c318cd258878e9/notes/000011-bitcoin-upgrade/scripts/vectors"
@@ -113,7 +165,10 @@ def vectors():
     with tempfile.TemporaryDirectory(dir=TARGET) as tmp:
         verifier = Path(tmp) / "hashstone-vectors"
         subprocess.run([
-            os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-I", src,
+            # This standalone reader links the portable translation unit only.
+            # Core's node build owns CPU dispatch and the SIMD object files.
+            os.environ.get("CXX", "c++"), "-std=c++20", "-O2",
+            "-DDISABLE_OPTIMIZED_SHA256", "-I", src,
             ROOT / "examples/hashstone-vectors.cpp", src / "crypto/shrincs.cpp",
             src / "crypto/sha256.cpp", "-o", verifier,
         ], check=True)
@@ -121,35 +176,41 @@ def vectors():
             "cargo", "run", "--release", "--locked", "--package", "glyphteck-proof-research",
             "--example", "shrincs-vectors", "--jobs", JOBS, "--target-dir", TARGET,
             "--", verifier, *files,
-        ], cwd=ROOT, check=True)
+        ], cwd=ROOT, check=True, input=json.dumps(addresses).encode())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("privacy", help="measure encrypted delivery across local wallet processes")
+    commands.add_parser("quote", help="check the pool fee budget without proving").add_argument("plan", type=Path)
     commands.add_parser("scale", help="fund independent accounts and redeem on a restarted node").add_argument("plan", type=Path)
     commands.add_parser("node", help="build just the generic research node")
-    commands.add_parser("vectors", help="compare both Rust libraries and the Hashstone C++ verifier")
+    commands.add_parser("addresses", help="check published BIP 360 examples with the bundled Core parser")
+    commands.add_parser("vectors", help="check wallet outputs, both Rust libraries and the Hashstone C++ verifier")
     commands.add_parser("shrincsnet", help="check Hashstone and archived signet spends offline")
-    commands.add_parser("images", help="build both payment programs and print their IDs")
+    commands.add_parser("images", help="build both payment programs, verify their IDs against the wallet pins and print them")
     create = commands.add_parser("create")
     create.add_argument("plan", type=Path)
     create.add_argument("blocks", type=Path)
-    commands.add_parser("replay").add_argument("blocks", type=Path)
+    for action in ("replay", "signatures", "check-signatures"):
+        commands.add_parser(action).add_argument("blocks", type=Path)
     args = parser.parse_args()
-    if args.action in ("create", "scale") and not args.plan.is_file():
+    if args.action in ("quote", "create", "scale") and not args.plan.is_file():
         parser.error("provide a local plan file")
-    if args.action == "replay" and not args.blocks.is_file():
+    if args.action in ("replay", "check-signatures") and not args.blocks.is_file():
         parser.error("replay requires a public block file")
-    if args.action == "create" and (args.blocks.exists() or not args.blocks.parent.is_dir()):
+    if args.action in ("create", "signatures") and (args.blocks.exists() or not args.blocks.parent.is_dir()):
         parser.error("choose an unused filename in an existing directory")
 
     TARGET.mkdir(parents=True, exist_ok=True)
+    if args.action == "addresses":
+        address_vectors()
+        return
     if args.action == "vectors":
         return vectors()
     env = {name: value for name, value in os.environ.items() if not name.startswith("RISC0_")}
-    if args.action in ("node", "create", "replay", "scale"):
+    if args.action in ("node", "create", "replay", "scale", "signatures", "check-signatures"):
         binary = node()
         env["PATH"] = str(binary.parent) + os.pathsep + env["PATH"]
     if args.action == "node":
@@ -161,9 +222,9 @@ def main():
         env["GLYPHTECK_PROVER"] = str(prover)
     cargo("glyphteck-proof-research")
     command = [TARGET / "release/glyphteck-proof-research", args.action]
-    if args.action in ("create", "scale"):
+    if args.action in ("quote", "create", "scale"):
         command.append(args.plan.resolve())
-    if args.action in ("create", "replay"):
+    if args.action in ("create", "replay", "signatures", "check-signatures"):
         command.append(args.blocks.resolve())
     subprocess.run(command, env=env, check=True)
 

@@ -5,6 +5,14 @@
     { "name": "charlie", "deposit_sats": 0 }
   ],
   "refunds": [],
-  "batches": [["alice"], ["bob"]],
-  "fragments_per_funder": 7
+  "publisher": "service",
+  "carrier": "p2wsh",
+  "padding": "bucket",
+  "proof": "balanced",
+  "deposit": "encrypted",
+  "delivery": "attachment",
+  "minimum_groups": { "deposits": 1, "transfers": 1, "withdrawals": 1 },
+  "windows": [1, 1],
+  "withdrawals": 3,
+  "publication_bytes": 686000
 }

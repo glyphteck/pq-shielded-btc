@@ -4,15 +4,15 @@ use crate::{
     joint,
     participant::{Agent, Key},
     plan::{Plan, Terms},
-    pqsb::{Destination, Purpose, destination, fee},
+    pqsb::{Destination, Purpose, destination, fee, verify_inputs},
     settlement::Row,
 };
 use anyhow::{Context, Result, ensure};
-use bitcoin::{Address, Network, ScriptBuf, Transaction};
+use bitcoin::{Address, Network, Transaction};
 use glyphteck_delivery::recovery::Store;
 use glyphteck_regtest::{Coin, Engine, RegtestNode, relay};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use std::{collections::BTreeMap, num::NonZeroU32, path::Path, time::Instant};
 
 /// Public blocks and the script evidence needed for the unspent outputs.
 #[derive(Serialize, Deserialize)]
@@ -33,14 +33,25 @@ impl StockRound {
     /// Check the exact blocks on a fresh stock node, then return the public
     /// payment data and balances that a separate reader can reconcile.
     pub fn replay(&self) -> Result<Receipt> {
-        let terms = Terms::from_blocks(&Chain::decode(&self.blocks)?)?;
+        Ok(self.verified()?.0)
+    }
+
+    /// Validate the round once and retain the public ledger for local scans.
+    /// No scanner or wallet secrets go to the node.
+    pub fn verified(&self) -> Result<(Receipt, crate::ledger::Ledger)> {
+        let blocks = Chain::decode(&self.blocks)?;
+        let terms = Terms::from_blocks(&blocks)?;
         ensure!(
-            self.blocks.len() == terms.tip() as usize,
+            (terms.settled() as usize + 1..=terms.max_height() as usize)
+                .contains(&self.blocks.len()),
             "unexpected block count"
         );
         let node = RegtestNode::import(Engine::Stock, &self.blocks)?;
-        let chain = Chain::read(&node, terms)?;
-        ensure!(chain.blocks == self.blocks, "unexpected branch");
+        // Import submitted every block to a fresh, disconnected node.
+        // Reuse the decoded blocks. The reader checks both Merkle roots,
+        // the header links, Core's selected tip and each live outpoint.
+        let chain = Chain::from_blocks(blocks, terms)?;
+        ensure!(chain.blocks == self.blocks, "noncanonical block encoding");
         let receipt = chain.verify(&node, &self.unspent_scripts)?;
         node.stop()?;
         Ok(receipt)
@@ -214,9 +225,14 @@ fn fund(
     Ok((node, owners))
 }
 
-fn settle(catalog: &mut Catalog, plan: &Plan, directory: &Path) -> Result<RegtestNode> {
+fn prepare_settlement(
+    catalog: &mut Catalog,
+    plan: &Plan,
+    directory: &Path,
+    max_new_drafts: NonZeroU32,
+) -> Result<(RegtestNode, usize)> {
     let terms = plan.terms()?;
-    let mut accounts = (0..terms.exits)
+    let mut accounts = (0..plan.wallets.len())
         .map(|i| Account::new(catalog.store, &format!("wallet-{i}")))
         .collect::<Result<Vec<_>>>()?;
     let agents = accounts.iter().map(|w| w.agent.clone()).collect::<Vec<_>>();
@@ -225,7 +241,11 @@ fn settle(catalog: &mut Catalog, plan: &Plan, directory: &Path) -> Result<Regtes
     let (node, owners) = fund(catalog, senders, plan)?;
     let chain = Chain::read(&node, terms)?;
     let state = chain.deposits()?;
-    let publisher = Agent::start(catalog.store, "publisher")?;
+    let publisher = plan
+        .publisher
+        .paid()
+        .then(|| Agent::start(catalog.store, "publisher"))
+        .transpose()?;
     let mut funders = vec![];
     for (owner, source) in owners.into_iter().zip(state.coins) {
         ensure!(destination(&source.output)? == owner.address());
@@ -233,25 +253,67 @@ fn settle(catalog: &mut Catalog, plan: &Plan, directory: &Path) -> Result<Regtes
         let row = Row {
             source,
             reserve: catalog.create(&agent, Purpose::Joint)?.address(),
-            transit: (1..terms.parts)
-                .map(|_| Ok(catalog.issue(&agent)?.address()))
-                .collect::<Result<_>>()?,
-            service: catalog.issue(&publisher)?.address(),
+            service: publisher
+                .as_ref()
+                .map(|p| catalog.issue(p).map(|k| k.address()))
+                .transpose()?,
         };
         funders.push((row, agent));
     }
-    joint::clear(
-        catalog.store,
-        &node,
-        &chain,
-        funders,
-        &agents[terms.funders..],
-        plan,
-    )?;
     for sender in senders {
         sender.cash_balance(&chain)?;
     }
-    Ok(node)
+    let holder = joint::clear(
+        catalog.store,
+        &node,
+        &crate::index::FundingProof::regtest(&chain)?,
+        funders,
+        &agents,
+        plan,
+        max_new_drafts,
+    )?;
+    // No publication has been broadcast. Drop all signing sessions and
+    // exercise recovery from one independent holder on a fresh node.
+    ensure!(
+        node.height()? == terms.ready(),
+        "unexpected publication before handoff"
+    );
+    node.stop()?;
+    Ok((RegtestNode::import(Engine::Stock, &chain.blocks)?, holder))
+}
+
+/// Reopen one wallet using its own live record and the current public history.
+/// No transaction or signing handle crosses the restart boundary.
+fn settle(node: &RegtestNode, store: &Store, terms: Terms, holder: usize) -> Result<()> {
+    let active = Chain::read(node, terms)?;
+    let wallet = Agent::resume(store, &format!("wallet-{holder}"))?;
+    let (parents, signed) = wallet.relay_settlement(&active)?;
+    ensure!(
+        parents.len() + active.publication_prefix()?.len() == terms.publications(),
+        "incomplete settlement package"
+    );
+    if !parents.is_empty() {
+        for tx in relay::deliver(parents)? {
+            let height = node.height()? + 1;
+            node.broadcast_and_mine(&tx, height, terms.publication_fee(height, &tx)?)?;
+        }
+    }
+    let proposal = Chain::read(node, terms)?.proposed()?;
+    let tx = signed.deliver()?;
+    let cost = verify_inputs(
+        &proposal.carriers.coins,
+        &tx,
+        &proposal.outputs,
+        Purpose::Joint,
+    )?;
+    node.broadcast_and_mine(&tx, terms.settled(), cost)?;
+    println!(
+        "joint settlement confirmed   {} inputs   {} withdrawals   {} vB   {cost} miner sats",
+        tx.input.len(),
+        terms.exits,
+        tx.vsize()
+    );
+    Ok(())
 }
 
 fn detach_settlement(node: &RegtestNode, terms: Terms) -> Result<()> {
@@ -269,25 +331,69 @@ fn detach_settlement(node: &RegtestNode, terms: Terms) -> Result<()> {
     })
 }
 
-fn collect(node: &RegtestNode, catalog: &mut Catalog, terms: Terms) -> Result<()> {
+pub(crate) fn pending_collections(node: &RegtestNode, txs: &[Transaction]) -> Result<()> {
+    let mut points = Vec::with_capacity(txs.len());
+    for tx in txs {
+        ensure!(
+            tx.input.len() == 1 && tx.output.len() == 1,
+            "expected an independent collection"
+        );
+        points.push(tx.input[0].previous_output);
+    }
+    let snapshot = node.pending_spends(&points)?;
+    for tx in txs {
+        ensure!(snapshot.contains(tx)?, "missing signed collection");
+    }
+    Ok(())
+}
+
+/// The wallets have already signed separately. A miner can collect these
+/// transactions in one block without learning an order from separate heights.
+pub(crate) fn mine_collections(node: &RegtestNode, txs: &[Transaction]) -> Result<()> {
+    ensure!(!txs.is_empty(), "missing collections");
+    let mut expected = BTreeMap::new();
+    for tx in txs {
+        ensure!(
+            expected.insert(tx.compute_txid(), tx).is_none(),
+            "duplicate collection"
+        );
+        node.admit(tx, fee(&tx.output))?;
+    }
+    pending_collections(node, txs)?;
+    node.mine_empty(1)?;
+    for tx in node.block(node.height()?)?.txdata.iter().skip(1) {
+        ensure!(
+            expected.remove(&tx.compute_txid()) == Some(tx),
+            "different mined collection"
+        );
+        ensure!(node.unspent(&Coin::at(tx, 0)?)?, "missing collected output");
+    }
+    ensure!(expected.is_empty(), "incomplete collection block");
+    Ok(())
+}
+
+fn collect(node: &RegtestNode, catalog: &mut Catalog, plan: &Plan) -> Result<()> {
+    let terms = plan.terms()?;
     let chain = Chain::read(node, terms)?;
     let paid = chain.settled()?;
     let mut withdrawals = BTreeMap::new();
     // A recipient can collect before any funder or publisher returns.
-    let mut wallets = Vec::with_capacity(terms.exits);
-    for i in (terms.funders..terms.exits).chain(0..terms.funders) {
+    let mut wallets = Vec::with_capacity(plan.wallets.len());
+    for i in (terms.funders..plan.wallets.len()).chain(0..terms.funders) {
         println!(
             "reopening withdrawal wallet {}/{}",
             wallets.len() + 1,
-            terms.exits
+            plan.wallets.len()
         );
-        let wallet = Agent::resume(catalog.store, &format!("wallet-{i}"))?;
-        wallet.redeem(&chain)?;
-        wallets.push(wallet);
+        wallets.push(Agent::resume(catalog.store, &format!("wallet-{i}"))?);
     }
+    Agent::redeem(catalog.store, &wallets, &chain)?;
     // Delivery batches already signed transactions. No owner needs another
     // owner's authorization, key, note opening or bitcoin input to spend.
-    for (tx, script) in joint::submissions::<(Transaction, ScriptBuf)>(&wallets)? {
+    let slots = joint::withdrawal_slots(terms, &paid.transcript.windows)?;
+    let packets = joint::submissions::<joint::Collection>(&wallets, slots)?;
+    for collection in joint::real_submissions(packets, terms.exits)? {
+        let (tx, script) = collection.read()?;
         ensure!(tx.input.len() == 1 && tx.output.len() == 1);
         let coin = Coin::at(&tx, 0)?;
         ensure!(
@@ -308,14 +414,21 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog, terms: Terms) -> Result<()
     }
     drop(wallets);
     println!("all wallets recovered their claimed notes and attachments");
-    for payout in &paid.settlement.payouts {
-        let tx = withdrawals
-            .remove(&payout.point)
-            .context("missing independent spend")?;
-        node.broadcast_and_mine(&tx, node.height()? + 1, fee(&tx.output))?;
-        ensure!(node.unspent(&Coin::at(&tx, 0)?)?);
-    }
+    let spends = paid
+        .settlement
+        .payouts
+        .iter()
+        .map(|payout| {
+            withdrawals
+                .remove(&payout.point)
+                .context("missing independent spend")
+        })
+        .collect::<Result<Vec<_>>>()?;
     ensure!(withdrawals.is_empty());
+    mine_collections(node, &spends)?;
+    if paid.publisher.is_empty() {
+        return Ok(());
+    }
     println!("all withdrawals collected before publisher restart");
     let publisher = Account::resume(catalog, "publisher", terms.funders)?;
     let mut keys = publisher
@@ -332,15 +445,16 @@ fn collect(node: &RegtestNode, catalog: &mut Catalog, terms: Terms) -> Result<()
         let cash = catalog.issue(&publisher.agent)?;
         fees.push(key.sweep(coin, cash.address())?);
     }
-    for tx in relay::deliver(fees)? {
-        node.broadcast_and_mine(&tx, node.height()? + 1, fee(&tx.output))?;
-    }
-    Ok(())
+    mine_collections(node, &relay::deliver(fees)?)
 }
 
 /// Generate and verify one complete round. Keys remain local. Successful
 /// creation saves only the public transcript and live script evidence.
-pub fn create(store: &Store, directory: impl AsRef<Path>) -> Result<StockRound> {
+pub fn create(
+    store: &Store,
+    directory: impl AsRef<Path>,
+    max_new_drafts: NonZeroU32,
+) -> Result<StockRound> {
     let directory = directory.as_ref().canonicalize()?;
     let plan = Plan::read(&directory)?;
     let terms = plan.terms()?;
@@ -354,12 +468,13 @@ pub fn create(store: &Store, directory: impl AsRef<Path>) -> Result<StockRound> 
         issued: BTreeMap::new(),
         store,
     };
-    let node = settle(&mut catalog, &plan, &directory)?;
+    let (node, holder) = prepare_settlement(&mut catalog, &plan, &directory, max_new_drafts)?;
+    settle(&node, store, terms, holder)?;
     detach_settlement(&node, terms)?;
     let blocks = node.blocks(terms.settled())?;
     node.stop()?;
     let node = RegtestNode::import(Engine::Stock, &blocks)?;
-    collect(&node, &mut catalog, terms)?;
+    collect(&node, &mut catalog, &plan)?;
     node.check_rollback(terms.ready() + 1, |short| {
         let chain = Chain::read(short, terms)?;
         ensure!(chain.proposed().is_err() && chain.settled().is_err());

@@ -1,6 +1,6 @@
 # how much needs to change in bitcoin?
 
-**the reason to change consensus here is independent withdrawal.** on stock bitcoin each funder must authorize the final payout. for a shared pool to pay a recipient on its own proof, bitcoin must also enforce what the proof says about the actual spend, including how much remains for everyone else.
+**the reason to change consensus here is independent withdrawal.** in the shared round on stock bitcoin each funder must authorize the final payout. for a shared pool to pay a recipient on its own proof, bitcoin must also enforce what the proof says about the actual spend, including how much remains for everyone else.
 
 ## what changes in the research build?
 
@@ -19,12 +19,12 @@ the conceptual minimum for shared state in this design is a transaction-bound au
 | --- | --- | --- |
 | who holds principal? | individual funders until the joint payment confirms | one state output backs the pool until withdrawal |
 | who checks transfers? | wallets and public readers | each upgraded node verifies the program proof |
-| what if a funder leaves? | private payments can stay pending. confirmed withdrawals remain spendable | a recipient can submit its own proof against current state |
+| what if a funder leaves? | before signing, the payment can stall. a holder of the complete signed package can relay it without the funders if its inputs remain available | a recipient can submit its own proof against current state |
 | what becomes public? | funding paths, proof records, final payouts and later spends | each state update, commitments, spend markers, pool balance, deposits and withdrawals |
 | what does a returning wallet need? | blocks, note seed, one-time keys and retained signing records | blocks, a 32-byte seed and the agreed program. a new proof needs access to a prover |
-| personal spend | one-time [PQSB](BOUNDARIES.md#cryptographic-scope) script with ECDSA checks | stateless SHRINCS |
+| personal spend | one-time [PQSB](BOUNDARIES.md#cryptographic-scope) script with ECDSA checks | stateless SHRINCS in the pool. [separate stateful control](research/src/p2mr/comparison.rs) |
 
-stock publication puts the entire padded transcript in ordinary output data. in the [recorded round](RECEIPT.md), the 1,568,000 transcript bytes alone use 6,272,000 weight units. that exceeds [one bitcoin block](https://bips.dev/141/) before any signatures or transaction overhead. each payment carrier must separately meet the [standard transaction weight limit](https://github.com/bitcoin/bitcoin/blob/v32.1/src/policy/policy.h) and the local [data policy](https://bitcoincore.org/en/releases/30.0/). one transaction per block is a test schedule.
+stock publication commits each [piece of the payment history](REPRODUCING.md#stock-publication) to a native P2WSH or taproot data output. a conforming reveal publishes the bytes in the witness. wallets require the full script and [opening](src/witness/program.rs). [bip 141](https://bips.dev/141/) counts that payload at one weight unit per byte. parents, reserve inputs and deposit and settlement markers have their own costs. each transaction still has to meet the [standard weight limit](bitcoin/src/policy/policy.h) and local [relay policy](https://bitcoincore.org/en/releases/30.0/). mining one transaction per block is a test schedule.
 
 ## stock policy and block acceptance
 
@@ -39,12 +39,12 @@ the table records the results of replaying the public fixtures on a disconnected
 
 | core 32.1, standard policy | would admit to mempool | accepted mined blocks |
 | --- | ---: | ---: |
-| stock payments | 33 of 33 | 138 of 138 |
+| [stock payments](RECEIPT.md) | 22 of 22 | 126 of 126 |
 | research payments | 0 of 18 | 123 of 123 |
 
 all 18 research spends returned `bad-txns-nonstandard-inputs`. [stock policy](https://github.com/bitcoin/bitcoin/blob/v32.1/src/policy/policy.cpp#L234) discourages spending unknown witness programs. [segwit](https://github.com/bitcoin/bips/blob/master/bip-0141.mediawiki#witness-program) leaves room to add spending restrictions later. old nodes can accept these mined blocks without knowing the proposed rule. they enforce **neither the new signature nor the proof** on those coins. the research node checks both and has corresponding local policy changes.
 
-this checks compatibility on two specific valid histories. it cannot establish compatibility for all blocks, real-world propagation, network support or activation. the stock demonstration uses P2WSH throughout. installing just the research wallet on today's bitcoin network would leave the proposed output unprotected.
+this checks compatibility on two specific valid histories. it cannot establish compatibility for all blocks, real-world propagation, network support or activation. the stock recording in this table uses P2WSH throughout. the [other carriers](COMPARISON.md) have separate measurements. installing just the research wallet on today's bitcoin network would leave the proposed output unprotected.
 
 ## does this use PIPEs?
 
@@ -52,7 +52,11 @@ no. the [shielded bitcoin paper](https://eprint.iacr.org/2026/2749) describes pr
 
 [bitcoin PIPEs v2](https://eprint.iacr.org/2026/186) proposes using witness encryption to make access to a bitcoin signing key depend on satisfying a condition. bitcoin would see a standard schnorr signature. that proposal alone would leave an elliptic-curve signature in the spending path.
 
-our stock wallets can spend pending notes again inside the round. a joint transaction pays the final balances on bitcoin. until confirmation, withdrawing requires the funders' cooperation. the research build enforces the shared program directly. [related work](RESEARCH.md#comparing-private-payments) compares the underlying assumptions.
+our stock wallets can spend pending notes again inside the round. each funder must sign a joint transaction paying the final balances on bitcoin. a wallet that receives the complete package can try to confirm it independently. the research build enforces the shared program directly. [related work](RESEARCH.md#comparing-private-payments) compares the assumptions.
+
+bitcoin nodes also have local relay limits. bitcoin core [introduced cluster policy in 31.0](https://bitcoincore.org/en/releases/31.0/). connecting otherwise independent unconfirmed parents through one payout can put their data transactions in the same cluster. [our scheduler](src/joint/schedule.rs) reads the node’s settings, counts connected transactions once and stages the work across blocks if necessary. a different relay schedule leaves the signed agreement and consensus rules intact.
+
+[earlier exits](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin) are possible with existing bitcoin scripts when the users agree a specific payout in advance. check the locked capacity, signature rules, remaining time to confirm and what happens if a signer stops before reaching agreement. none of these contracts can take an arbitrary new private ledger state and release that balance on demand.
 
 ## why these rules?
 
@@ -68,7 +72,7 @@ a proof verifier must know **what was proved**. checking some valid execution is
 
 ## cost of entry
 
-the [stock receipt](RECEIPT.md) covers eight private payments and a complete close. the [research receipt](research/README.md#recorded-round) includes five private payments, two public withdrawals from a continuing pool and a separate two-recipient program. the costs of those workflows do not give a per-payment speedup.
+the [stock receipt](RECEIPT.md) covers two payment windows and a complete close. the [research receipt](research/README.md#recorded-round) includes private payments, two public withdrawals from a continuing pool and a separate two-recipient program. compare equivalent work before claiming a cost advantage.
 
 proof carrier pricing, proof size and withdrawal rules are independent variables. a different pricing rule can reduce a fee without changing spending authority. a transaction-bound verifier can change spending authority even if fees rise.
 

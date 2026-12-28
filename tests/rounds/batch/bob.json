@@ -1,0 +1,7 @@
+{
+  "limits": { "max_pending_sats": 1250000, "max_age_blocks": 12, "min_other_withdrawals": 3 },
+  "windows": [
+    [{"to": "charlie", "sats": 250000}],
+    [{"to": "dana", "sats": 500000}]
+  ]
+}

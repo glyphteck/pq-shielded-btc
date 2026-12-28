@@ -1,4 +1,7 @@
 //! disconnected bitcoin core harness for fresh, disposable regtest chains.
+#[cfg(test)]
+mod anchors;
+pub mod mempool;
 pub mod relay;
 pub mod round;
 use anyhow::{Context, Result, bail, ensure};
@@ -29,6 +32,15 @@ use zeroize::Zeroizing;
 pub struct Coin {
     pub point: OutPoint,
     pub output: TxOut,
+}
+
+/// What the local validating node can establish about this exact output.
+/// Mempool spends are independent of this active-chain observation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CoinHistory {
+    Missing,
+    Unspent(u32),
+    Spent(Transaction),
 }
 
 impl Coin {
@@ -180,7 +192,30 @@ struct Network {
 #[derive(Deserialize)]
 struct Blockchain {
     chain: String,
+    blocks: u32,
+    headers: i64,
+    initialblockdownload: bool,
+    bestblockhash: bitcoin::BlockHash,
 }
+
+impl Blockchain {
+    fn tip(self, chain: &str) -> Result<(u32, bitcoin::BlockHash)> {
+        ensure!(self.chain == chain, "unexpected bitcoin network");
+        Ok((self.blocks, self.bestblockhash))
+    }
+}
+
+/// A live wallet needs the selected branch caught up to this node's own
+/// headers. This does not establish connectivity or global freshness.
+pub fn check_chain_tip(json: &[u8], chain: &str) -> Result<(u32, bitcoin::BlockHash)> {
+    let info: Blockchain = serde_json::from_slice(json)?;
+    ensure!(
+        !info.initialblockdownload && info.headers == i64::from(info.blocks),
+        "node is still synchronizing"
+    );
+    info.tip(chain)
+}
+
 #[derive(Deserialize)]
 struct DeploymentInfo {
     deployments: ResearchRules,
@@ -203,6 +238,47 @@ struct Acceptance {
     fees: Option<Fees>,
     #[serde(rename = "reject-reason")]
     reason: Option<String>,
+    #[serde(rename = "package-error")]
+    package_error: Option<String>,
+}
+
+impl Acceptance {
+    fn check(self, tx: &Transaction, fee: u64) -> Result<()> {
+        ensure!(
+            self.txid == tx.compute_txid().to_string()
+                && self.wtxid == tx.compute_wtxid().to_string(),
+            "mempool response for a different transaction"
+        );
+        ensure!(
+            self.allowed == Some(true) && self.package_error.is_none(),
+            "core mempool rejection: {:?}",
+            self.reason.or(self.package_error)
+        );
+        ensure!(
+            self.vsize == Some(tx.vsize())
+                && sats(&self.fees.context("missing mempool fees")?.base)? == fee,
+            "core disagrees with the signed payment"
+        );
+        Ok(())
+    }
+}
+
+/// Confirm each exact txid, witness id, virtual size and fee in a dry run.
+/// Accepting a package neither relays it nor guarantees future confirmation.
+pub fn check_package_result(json: &[u8], spends: &[(&Transaction, u64)]) -> Result<()> {
+    let results: Vec<Acceptance> = serde_json::from_slice(json)?;
+    check_acceptance(results, spends)
+}
+
+fn check_acceptance(results: Vec<Acceptance>, spends: &[(&Transaction, u64)]) -> Result<()> {
+    ensure!(
+        !spends.is_empty() && spends.len() == results.len(),
+        "incomplete package response"
+    );
+    for (decision, (tx, fee)) in results.into_iter().zip(spends) {
+        decision.check(tx, *fee)?;
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 struct Fees {
@@ -210,6 +286,7 @@ struct Fees {
 }
 #[derive(Deserialize)]
 struct Confirmed {
+    bestblock: bitcoin::BlockHash,
     confirmations: u32,
     value: Box<RawValue>,
     #[serde(rename = "scriptPubKey")]
@@ -218,6 +295,36 @@ struct Confirmed {
 #[derive(Deserialize)]
 struct PublicScript {
     hex: String,
+}
+
+/// bitcoin-cli prints an empty line for a null JSON-RPC result. A missing
+/// output is never evidence that a previously signed payment confirmed.
+pub fn check_unspent_result(json: &[u8], coin: &Coin, tip: bitcoin::BlockHash) -> Result<bool> {
+    if json.iter().all(u8::is_ascii_whitespace) {
+        return Ok(false);
+    }
+    unspent_at(serde_json::from_slice(json)?, coin, tip)
+}
+
+fn unspent_at(found: Option<Confirmed>, coin: &Coin, tip: bitcoin::BlockHash) -> Result<bool> {
+    if let Some(out) = &found {
+        ensure!(
+            out.bestblock == tip,
+            "output belongs to a different chain tip"
+        );
+    }
+    Ok(checked_depth(found, coin)?.is_some())
+}
+
+fn checked_depth(found: Option<Confirmed>, coin: &Coin) -> Result<Option<u32>> {
+    let Some(out) = found else { return Ok(None) };
+    ensure!(
+        out.confirmations > 0
+            && sats(&out.value)? == coin.sats()
+            && hex::decode(out.script.hex)? == coin.output.script_pubkey.as_bytes(),
+        "core disagrees with the confirmed output"
+    );
+    Ok(Some(out.confirmations))
 }
 
 // Keep the exact decimal RPC token. Never round-trip bitcoin through f64.
@@ -248,6 +355,7 @@ impl RegtestNode {
                 "-par=1",
                 "-acceptnonstdtxn=0",
                 "-txindex=0",
+                "-blockfilterindex=basic",
                 &format!("-datadir={}", dir.path().display()),
                 &format!("-rpcport={port}"),
                 "-rpcbind=127.0.0.1",
@@ -329,6 +437,105 @@ impl RegtestNode {
 
     pub fn height(&self) -> Result<u32> {
         self.rpc("getblockcount", EMPTY)
+    }
+
+    /// Read the height and block hash from a single chain snapshot.
+    pub fn tip(&self) -> Result<(u32, bitcoin::BlockHash)> {
+        let info: Blockchain = self.rpc("getblockchaininfo", EMPTY)?;
+        info.tip("regtest")
+    }
+
+    /// Locate a confirmed spend on this disconnected node, including
+    /// its witnesses and outputs. A filter hit alone proves nothing.
+    pub fn confirmed_spend(&self, coin: &Coin) -> Result<Option<Transaction>> {
+        Ok(match self.coin_history(coin)? {
+            CoinHistory::Spent(tx) => Some(tx),
+            CoinHistory::Missing | CoinHistory::Unspent(_) => None,
+        })
+    }
+
+    /// Distinguish a payment absent on this branch from a payment the
+    /// recipient has already moved. Inspect matching active blocks in full.
+    pub fn coin_history(&self, coin: &Coin) -> Result<CoinHistory> {
+        #[derive(Deserialize)]
+        struct Scan {
+            completed: bool,
+            from_height: u32,
+            to_height: u32,
+            relevant_blocks: Vec<bitcoin::BlockHash>,
+        }
+        #[derive(Deserialize)]
+        struct Header {
+            height: u32,
+            confirmations: i32,
+        }
+        let tip = self.tip()?;
+        if let Some(depth) = self.unspent_depth(coin)? {
+            ensure!(self.tip()? == tip, "coin branch changed");
+            return Ok(CoinHistory::Unspent(depth));
+        }
+        // getblockfilter waits for the index to catch up. scanblocks
+        // alone can silently omit a range with an unavailable filter.
+        self.basic_filter(tip.1)?;
+        let descriptor = format!("raw({})", hex::encode(coin.output.script_pubkey.as_bytes()));
+        let scan: Scan = self.rpc("scanblocks", ("start", [descriptor], 0, tip.0))?;
+        ensure!(
+            scan.completed && scan.from_height == 0 && scan.to_height == tip.0,
+            "incomplete spend scan"
+        );
+        let mut funded = false;
+        let mut spend = None;
+        for hash in scan.relevant_blocks {
+            let header: Header = self.rpc("getblockheader", (hash.to_string(), true))?;
+            ensure!(
+                header.confirmations > 0 && header.height <= tip.0,
+                "detached spend block"
+            );
+            let block = self.block(header.height)?;
+            ensure!(block.block_hash() == hash, "changed spend block");
+            for tx in block.txdata {
+                if tx.compute_txid() == coin.point.txid {
+                    ensure!(
+                        !funded && tx.output.get(coin.point.vout as usize) == Some(&coin.output),
+                        "different funding output"
+                    );
+                    funded = true;
+                }
+                if tx
+                    .input
+                    .iter()
+                    .any(|input| input.previous_output == coin.point)
+                {
+                    ensure!(funded && spend.is_none(), "unexpected spend");
+                    spend = Some(tx);
+                }
+            }
+        }
+        ensure!(
+            self.tip()? == tip && funded == spend.is_some(),
+            "inconsistent spend scan"
+        );
+        Ok(spend.map_or(CoinHistory::Missing, CoinHistory::Spent))
+    }
+
+    /// Fetch the same BIP158 basic filter every wallet would receive.
+    /// No addresses, scripts, transaction ids or viewing keys cross RPC.
+    pub fn basic_filter(
+        &self,
+        hash: bitcoin::BlockHash,
+    ) -> Result<(bitcoin::bip158::BlockFilter, bitcoin::bip158::FilterHeader)> {
+        #[derive(Deserialize)]
+        struct Basic {
+            filter: String,
+            header: String,
+        }
+        let data: Basic = self.rpc("getblockfilter", (hash.to_string(), "basic"))?;
+        Ok((
+            bitcoin::bip158::BlockFilter {
+                content: hex::decode(data.filter)?,
+            },
+            data.header.parse()?,
+        ))
     }
 
     pub fn mine(&self, n: u32, addr: &Address) -> Result<()> {
@@ -422,34 +629,160 @@ impl RegtestNode {
         }
     }
 
-    fn check_spend(&self, tx: &Transaction, expected_fee: u64) -> Result<()> {
-        let test = self.acceptance(tx)?;
+    /// Ask the local node to check the complete spend without broadcasting it.
+    pub fn check_spend(&self, tx: &Transaction, expected_fee: u64) -> Result<()> {
+        self.acceptance(tx)?.check(tx, expected_fee)
+    }
+
+    /// Dry-run dependent transactions together without populating the mempool.
+    pub fn check_package(&self, spends: &[(&Transaction, u64)]) -> Result<()> {
+        let transactions = spends
+            .iter()
+            .map(|(tx, _)| serialize_hex(*tx))
+            .collect::<Vec<_>>();
+        let results = self.rpc("testmempoolaccept", [transactions])?;
+        check_acceptance(results, spends)
+    }
+
+    /// A reorg may move ancestors back into the local mempool. Identify
+    /// its exact signed prefix and test only the remaining descendants.
+    /// No transaction is submitted. This disconnected harness can read
+    /// the entire small, private regtest mempool in one RPC snapshot.
+    pub fn check_relay(&self, path: &[(&Transaction, u64)]) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Entry {
+            wtxid: String,
+            vsize_bip141: usize,
+            fees: Fees,
+        }
+        ensure!(!path.is_empty(), "empty relay path");
+        let mempool: std::collections::BTreeMap<String, Entry> =
+            self.rpc("getrawmempool", [true])?;
+        let mut prefix = 0;
+        for (i, &(tx, fee)) in path.iter().enumerate() {
+            if i > 0 {
+                ensure!(
+                    tx.input.len() == 1
+                        && tx.input[0].previous_output.txid == path[i - 1].0.compute_txid(),
+                    "disconnected relay path"
+                );
+            }
+            if let Some(present) = mempool.get(&tx.compute_txid().to_string()) {
+                ensure!(
+                    i == prefix
+                        && present.wtxid == tx.compute_wtxid().to_string()
+                        && present.vsize_bip141 == tx.vsize()
+                        && sats(&present.fees.base)? == fee,
+                    "mempool differs from the signed path"
+                );
+                prefix += 1;
+            }
+        }
+        if prefix < path.len() {
+            self.check_package(&path[prefix..])?;
+        }
+        Ok(prefix)
+    }
+
+    pub fn unspent(&self, coin: &Coin) -> Result<bool> {
+        Ok(self.unspent_depth(coin)?.is_some())
+    }
+
+    /// Current branch only. Relative locks follow the actual depth of this
+    /// exact output, including if the transaction confirms at a new height.
+    pub fn unspent_depth(&self, coin: &Coin) -> Result<Option<u32>> {
+        checked_depth(self.confirmed(coin)?, coin)
+    }
+
+    pub fn unspent_at(&self, coin: &Coin, tip: bitcoin::BlockHash) -> Result<bool> {
+        unspent_at(self.confirmed(coin)?, coin, tip)
+    }
+
+    fn confirmed(&self, coin: &Coin) -> Result<Option<Confirmed>> {
+        self.rpc(
+            "gettxout",
+            (coin.point.txid.to_string(), coin.point.vout, false),
+        )
+    }
+
+    /// Submit one checked transaction to this disconnected node without mining.
+    pub fn admit(&self, tx: &Transaction, expected_fee: u64) -> Result<()> {
+        self.check_spend(tx, expected_fee)?;
+        let txid: String = self.rpc("sendrawtransaction", [serialize_hex(tx)])?;
         ensure!(
-            test.allowed == Some(true),
-            "regtest mempool rejection: {:?}",
-            test.reason
-        );
-        ensure!(
-            test.vsize == Some(tx.vsize())
-                && sats(&test.fees.context("missing mempool fees")?.base)? == expected_fee,
-            "core disagrees with the signed payment"
+            txid == tx.compute_txid().to_string(),
+            "unexpected transaction id"
         );
         Ok(())
     }
 
-    pub fn unspent(&self, coin: &Coin) -> Result<bool> {
-        let found: Option<Confirmed> = self.rpc(
-            "gettxout",
-            (coin.point.txid.to_string(), coin.point.vout, false),
-        )?;
-        let Some(out) = found else { return Ok(false) };
+    /// Admission to this node's mempool never implies confirmation.
+    pub fn admit_package(
+        &self,
+        parent: (&Transaction, u64),
+        child: (&Transaction, u64),
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Package {
+            package_msg: String,
+        }
         ensure!(
-            out.confirmations > 0
-                && sats(&out.value)? == coin.sats()
-                && hex::decode(out.script.hex)? == coin.output.script_pubkey.as_bytes(),
-            "core disagrees with the confirmed output"
+            child
+                .0
+                .input
+                .iter()
+                .any(|i| i.previous_output.txid == parent.0.compute_txid()),
+            "unrelated package"
         );
-        Ok(true)
+        self.check_package(&[parent, child])?;
+        let answer: Package = self.rpc(
+            "submitpackage",
+            [[serialize_hex(parent.0), serialize_hex(child.0)]],
+        )?;
+        ensure!(
+            answer.package_msg == "success",
+            "package rejected: {}",
+            answer.package_msg
+        );
+        Ok(())
+    }
+
+    /// Submit both transactions together and check every byte in the block.
+    pub fn mine_package(
+        &self,
+        parent: (&Transaction, u64),
+        child: (&Transaction, u64),
+        expected_height: u32,
+    ) -> Result<()> {
+        self.admit_package(parent, child)?;
+        self.mine_empty(1)?;
+        let block = self.block(expected_height)?;
+        ensure!(
+            block.txdata.len() == 3 && &block.txdata[1] == parent.0 && &block.txdata[2] == child.0,
+            "mined a different package"
+        );
+        Ok(())
+    }
+
+    /// Replace the runner's own unconfirmed transaction on an isolated
+    /// node. Both transactions must pass the node's usual policy checks.
+    pub fn replace_and_mine(
+        &self,
+        original: (&Transaction, u64),
+        replacement: (&Transaction, u64),
+        expected_height: u32,
+    ) -> Result<()> {
+        let (before, fee) = original;
+        let (after, raised) = replacement;
+        ensure!(
+            raised > fee && !before.input.is_empty() && after.input.starts_with(&before.input),
+            "changed original inputs"
+        );
+        self.admit(before, fee)?;
+        self.broadcast_and_mine(after, expected_height, raised)?;
+        let mined = self.block(expected_height)?;
+        ensure!(mined.txdata.len() == 2 && mined.txdata[1] != *before);
+        Ok(())
     }
 
     pub fn broadcast_and_mine(
@@ -458,12 +791,7 @@ impl RegtestNode {
         expected_height: u32,
         expected_fee: u64,
     ) -> Result<()> {
-        self.check_spend(tx, expected_fee)?;
-        let txid: String = self.rpc("sendrawtransaction", [serialize_hex(tx)])?;
-        ensure!(
-            txid == tx.compute_txid().to_string(),
-            "unexpected transaction id"
-        );
+        self.admit(tx, expected_fee)?;
         self.mine_empty(1)?;
         let mined = self.block(expected_height)?;
         ensure!(mined.txdata.get(1) == Some(tx), "mined tx mismatch");
@@ -517,6 +845,62 @@ impl Drop for RegtestNode {
 mod tests {
     use super::*;
     use bitcoin::ScriptBuf;
+
+    #[test]
+    fn a_deposit_must_match_the_confirmed_unspent_output_exactly() -> Result<()> {
+        let coin = Coin {
+            point: OutPoint::null(),
+            output: TxOut {
+                value: Amount::from_sat(12_345),
+                script_pubkey: ScriptBuf::from_bytes(vec![0x51]),
+            },
+        };
+        let best = "29".repeat(32);
+        let tip = best.parse()?;
+        let raw = format!(
+            r#"{{"bestblock":"{best}","confirmations":1,"value":0.00012345,"scriptPubKey":{{"hex":"51"}}}}"#
+        );
+        assert!(check_unspent_result(raw.as_bytes(), &coin, tip)?);
+        assert!(check_unspent_result(raw.as_bytes(), &coin, "31".repeat(32).parse()?).is_err());
+        for missing in [b"\n".as_slice(), b"null"] {
+            assert!(!check_unspent_result(missing, &coin, tip)?);
+        }
+        for invalid in [
+            raw.replace("bestblock", "other"),
+            raw.replace("confirmations\":1", "confirmations\":0"),
+            raw.replace("0.00012345", "0.00012346"),
+            raw.replace("\"51\"", "\"52\""),
+        ] {
+            assert!(check_unspent_result(invalid.as_bytes(), &coin, tip).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chain_observations_bind_height_hash_and_network() -> Result<()> {
+        let reply = |hash: &str| {
+            format!(
+                r#"{{"chain":"signet","blocks":123,"headers":123,"initialblockdownload":false,"bestblockhash":"{hash}"}}"#
+            )
+        };
+        let hash = "47".repeat(32);
+        let data = reply(&hash);
+        let tip = check_chain_tip(data.as_bytes(), "signet")?;
+        assert_eq!(tip, (123, hash.parse()?));
+        assert!(check_chain_tip(data.as_bytes(), "regtest").is_err());
+        let other = reply(&"18".repeat(32));
+        assert_ne!(check_chain_tip(other.as_bytes(), "signet")?, tip);
+        for syncing in [
+            data.replace("false", "true"),
+            data.replace(r#""headers":123"#, r#""headers":124"#),
+            data.replace(r#""headers":123"#, r#""headers":-1"#),
+            data.replace("headers", "unknown"),
+            data.replace("initialblockdownload", "unknown"),
+        ] {
+            assert!(check_chain_tip(syncing.as_bytes(), "signet").is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn nullable_rpc_results_require_an_explicit_result() -> Result<()> {

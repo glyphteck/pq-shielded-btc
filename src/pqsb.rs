@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 // Upper bound for the level-85 tag witness, excluding the transaction's marker and flag.
 const WITNESS_BYTES: usize = 3929;
+const LOCK_BYTES: usize = 2036;
 const TEMPLATE_SHA256: &str = "2594012feda038c8e3bef284095f4e3cf1a1a8951b1668a32036bb691548b478";
 pub(crate) const RATE: u64 = 2;
 pub(crate) type Destination = [u8; 32];
@@ -120,6 +121,17 @@ fn check_witness(coin: &Coin, w: &bitcoin::Witness, mode: u8) -> Result<()> {
     Ok(())
 }
 
+/// Local block discovery, including sweeps with no payment marker. No
+/// address or wallet-specific query is needed. A matching public script
+/// alone says nothing about who authorized the transaction.
+pub(crate) fn reveals_lock(tx: &Transaction) -> bool {
+    tx.input.iter().any(|input| {
+        input.witness.last().is_some_and(|script| {
+            script.len() == LOCK_BYTES && LockSet::default().check(script).is_ok()
+        })
+    })
+}
+
 /// Normalize only public variable bytes of TagLock.level(85). Every opcode,
 /// push length, gate and signature check is pinned by the template digest.
 #[derive(Default)]
@@ -130,7 +142,7 @@ pub(crate) struct LockSet {
 
 impl LockSet {
     pub fn check(&mut self, bytes: &[u8]) -> Result<Destination> {
-        ensure!(bytes.len() == 2036, "unexpected PQSB script length");
+        ensure!(bytes.len() == LOCK_BYTES, "unexpected PQSB script length");
         let mut template = bytes.to_vec();
         for push in template[..82 * 21].as_chunks_mut::<21>().0 {
             let commitment: [u8; 20] = push[1..].try_into()?;
@@ -159,9 +171,22 @@ struct PublicScript {
 }
 
 #[derive(Serialize)]
-struct Request {
+pub(crate) struct Request {
     sats: u64,
     tx: String,
+}
+
+impl Request {
+    pub(crate) fn new(coin: &Coin, draft: &Transaction) -> Self {
+        Self {
+            sats: coin.sats(),
+            tx: serialize_hex(draft),
+        }
+    }
+
+    pub(crate) fn intent(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
 }
 
 fn signer(operation: &str) -> Command {
@@ -251,26 +276,35 @@ impl Key {
                 && draft.input[0].script_sig.is_empty(),
             "wrong input for signer"
         );
-        Ok(Request {
-            sats: coin.sats(),
-            tx: serialize_hex(draft),
-        })
+        Ok(Request::new(coin, draft))
+    }
+
+    /// A completed transaction can have descendants. If the signing call was
+    /// interrupted there are no bytes to publish yet. The ordinary signing
+    /// path checks the exact saved intent before it can invoke the signer.
+    pub fn completed(&self) -> Result<Option<Transaction>> {
+        completed(&self.backup)
     }
 
     pub fn prepare(&self, coin: &Coin, draft: &Transaction) -> Result<Option<u32>> {
         ensure!(draft.version == Version::ONE);
         let request = self.request(coin, draft)?;
         let record = self.backup.reopen()?;
-        record.remember(
-            &format!("draft-{}", draft.lock_time.to_consensus_u32()),
-            &serde_json::to_vec(&request)?,
-            || invoke("prepare", &record.recover()?, Some(&request)),
-        )
+        record.remember(&draft_slot(draft), &request.intent()?, || {
+            // Any draft that could have reached this key's signing
+            // decision already has a preparation record. Never start
+            // fresh work for an incompatible refund or payout.
+            ensure!(
+                record.signing_state()? == glyphteck_delivery::recovery::SigningState::Unused,
+                "key already committed, resume the original operation"
+            );
+            invoke("prepare", &record.recover()?, Some(&request))
+        })
     }
 
     fn publish(&self, coin: &Coin, draft: &Transaction) -> Result<Transaction> {
         let req = self.request(coin, draft)?;
-        let intent = serde_json::to_vec(&req)?;
+        let intent = req.intent()?;
         let signed = self.backup.reopen()?.decide(&intent, |state| {
             let raw: String = invoke("sign", state, Some(&req))?;
             let bytes = hex::decode(raw)?;
@@ -295,6 +329,81 @@ impl Key {
 
     pub fn sign(self, coin: &Coin, outputs: Vec<TxOut>) -> Result<Transaction> {
         self.publish(coin, &spending(coin.point, outputs))
+    }
+}
+
+pub(crate) enum Readiness {
+    Untried,
+    Rejected,
+    Ready(u32),
+}
+
+pub(crate) fn draft_slot(draft: &Transaction) -> String {
+    format!("draft-{}", draft.compute_txid())
+}
+
+/// Read the local readiness journal without invoking the signer.
+pub(crate) fn readiness(key: &KeyBackup, coin: &Coin, draft: &Transaction) -> Result<Readiness> {
+    let request = Request::new(coin, draft).intent()?;
+    let record = key.reopen()?;
+    Ok(match record.recall(&draft_slot(draft), &request)? {
+        None => Readiness::Untried,
+        Some(None) => Readiness::Rejected,
+        Some(Some(sequence)) => {
+            // A refund could have committed this reserve after preparation.
+            // A cached result alone says nothing about its present authority.
+            let mut selected = draft.clone();
+            selected.input[0].sequence = bitcoin::Sequence(sequence);
+            let intent = Request::new(coin, &selected).intent()?;
+            ensure!(
+                record.signing_state_for(&intent)?.is_some(),
+                "key committed to another spend"
+            );
+            Readiness::Ready(sequence)
+        }
+    })
+}
+
+#[test]
+fn a_committed_key_can_only_reopen_a_cached_preparation() -> Result<()> {
+    let key = Key {
+        script: ScriptBuf::new(),
+        backup: KeyBackup::new(b"no signing key")?,
+    };
+    let coin = Coin {
+        point: OutPoint::null(),
+        output: pay(key.address(), 50_000),
+    };
+    let mut draft = spending(coin.point, vec![pay([5; 32], 40_000)]);
+    draft.version = Version::ONE;
+    let record = key.backup.reopen()?;
+    let request = key.request(&coin, &draft)?.intent()?;
+    record.remember(&draft_slot(&draft), &request, || Ok(Some(12_u32)))?;
+    let mut chosen = draft.clone();
+    chosen.input[0].sequence = bitcoin::Sequence(12);
+    let intent = key.request(&coin, &chosen)?.intent()?;
+    assert!(
+        record
+            .decide(&intent, |_| anyhow::bail!("interrupted"))
+            .is_err()
+    );
+    assert_eq!(key.prepare(&coin, &draft)?, Some(12));
+    assert!(matches!(
+        readiness(&key.backup, &coin, &draft)?,
+        Readiness::Ready(12)
+    ));
+    draft.output[0] = pay([6; 32], 40_000);
+    let error = key.prepare(&coin, &draft).unwrap_err();
+    assert!(error.to_string().contains("already committed"));
+    Ok(())
+}
+
+/// Reopen only the public result. No signer, key import or new decision.
+pub(crate) fn completed(backup: &KeyBackup) -> Result<Option<Transaction>> {
+    use glyphteck_delivery::recovery::SigningState;
+    match backup.reopen()?.signing_state()? {
+        SigningState::Signed(bytes) => Ok(Some(deserialize(&bytes)?)),
+        SigningState::Unused | SigningState::Pending => Ok(None),
     }
 }
 

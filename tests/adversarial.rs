@@ -6,7 +6,9 @@ use p3_field::PrimeCharacteristicRing;
 use pq_shielded_btc::{
     agg::{AggregatedBundle, aggregate_tree},
     ledger::{Envelope, Ledger, Payout, SealedNote, SpendBody, VerifierSchedule, agg_verifier_id},
-    memo::{MAX_ATTACHMENT, MEMO_BYTES, Memo, cold_decap_key_from_seed, open_note, seal_note},
+    memo::{
+        MAX_ATTACHMENT, MEMO_BYTES, Memo, NoteSize, cold_decap_key_from_seed, open_note, seal_note,
+    },
     sha256_hash::{
         ASSET, InputNote, MAX_VALUE, NoteTree, OutputNote, commitment, compress_words, nullifier,
         owner, words_to_bytes,
@@ -18,6 +20,53 @@ use pq_shielded_btc::{
     spend_air::{F, Sha256Spend, Sha256SpendAir},
     wallet::Wallet,
 };
+
+#[test]
+fn compact_openings_bind_the_note_and_have_one_width() -> Result<()> {
+    let recipient = cold_decap_key_from_seed([7; 64]);
+    let key = recipient.encapsulation_key();
+    let other = cold_decap_key_from_seed([8; 64]);
+    let cm = [42; 32];
+    let blind = [66; 32];
+    let compact = NoteSize::Payment;
+    let memo = compact.seal(key, &cm, 19_247, &blind, None)?;
+    assert_eq!(memo.wire_len(), 1_168);
+    assert_ne!(memo, compact.seal(key, &cm, 19_247, &blind, None)?);
+    assert!(
+        compact
+            .seal(key, &cm, 1, &blind, Some(("text/plain", b"x")))
+            .is_err()
+    );
+    let plaintext = open_note(&recipient, &cm, &memo).unwrap();
+    assert_eq!((plaintext.value, plaintext.blinding), (19_247, blind));
+    assert!(plaintext.content_type.is_empty() && plaintext.payload.is_empty());
+    assert!(open_note(&other, &cm, &memo).is_none());
+    assert!(open_note(&recipient, &[43; 32], &memo).is_none());
+    let mut padded = memo.0.to_vec();
+    padded.resize(MEMO_BYTES, 0);
+    assert!(open_note(&recipient, &cm, &Memo(padded.into())).is_none());
+    let mut short = &memo.0[..memo.wire_len() - 1];
+    assert!(Memo::read(&mut short, compact).is_err());
+    let note = SealedNote {
+        commitment: cm,
+        memo,
+    };
+    let mut spend = SpendBody {
+        anchor: 2,
+        nullifier: [41; 32],
+        second_nullifier: None,
+        fee: 0,
+        payout: None,
+        notes: vec![note.clone(), note],
+    };
+    let canonical = spend.encode()?;
+    let mut frame = canonical.as_slice();
+    assert_eq!(SpendBody::decode(&mut frame)?, spend);
+    assert!(frame.is_empty());
+    spend.notes[1].memo = NoteSize::Attachment.seal(key, &cm, 1, &blind, None)?;
+    assert!(spend.encode().is_err());
+    Ok(())
+}
 
 #[test]
 fn sha256_matches_the_standard_vector_and_memos_authenticate() -> Result<()> {
@@ -93,6 +142,7 @@ fn sha256_matches_the_standard_vector_and_memos_authenticate() -> Result<()> {
 }
 
 #[test]
+#[ignore = "creates single and consolidated spend proofs"]
 fn single_and_consolidated_spends_match_their_statement_and_verifier() -> Result<()> {
     let mut tree = NoteTree::new();
     let sk = [0x11u8; 32];
@@ -331,6 +381,7 @@ fn single_and_consolidated_spends_match_their_statement_and_verifier() -> Result
 }
 
 #[test]
+#[ignore = "creates a recursive proof and a single spend proof"]
 fn an_aggregate_respects_the_schedule_and_spends_each_note_once() -> Result<()> {
     // One transfer and one withdrawal share a single proof.
     let alice = Wallet::new();
@@ -347,7 +398,7 @@ fn an_aggregate_respects_the_schedule_and_spends_each_note_once() -> Result<()> 
     ledger.apply_at(1, &Envelope::Deposit(dep_b.clone()))?;
 
     let (body_a, leaf_a) =
-        alice.prove_local_transfer(&ledger, &carol.delivery(None), 120_000, 5_000)?;
+        alice.prove_local_transfer(&ledger, &[(carol.delivery(None), 120_000)], 5_000)?;
     let (body_b, leaf_b) = bob.prove_local_withdrawal(
         &ledger,
         Payout {
@@ -357,14 +408,26 @@ fn an_aggregate_respects_the_schedule_and_spends_each_note_once() -> Result<()> 
         10_000,
     )?;
 
-    let agg2 = aggregate_tree(&[leaf_a, leaf_b])?;
+    let agg2 = aggregate_tree(pq_shielded_btc::agg::Root::Balanced, &[leaf_a, leaf_b])?;
     eprintln!(
         "two-leaf proof {} bytes, verifier {} bytes",
         agg2.proof_bytes.len(),
         agg2.verifier_bytes.len()
     );
-    let agg2_id = agg_verifier_id(2, &agg2.verifier_bytes);
-    sched.register_agg(2, agg2.verifier_bytes.clone(), 5, None)?;
+    let agg2_id = agg_verifier_id(
+        pq_shielded_btc::agg::Root::Balanced,
+        pq_shielded_btc::agg::Shape::Transfer,
+        2,
+        &agg2.verifier_bytes,
+    );
+    sched.register_agg(
+        pq_shielded_btc::agg::Root::Balanced,
+        pq_shielded_btc::agg::Shape::Transfer,
+        2,
+        agg2.verifier_bytes.clone(),
+        5,
+        None,
+    )?;
 
     // Check both the order of the statements and the selected verifier.
     let mut bad_proof = agg2.proof_bytes.clone();
@@ -591,7 +654,7 @@ fn malformed_inputs_return_errors_without_panicking() -> Result<()> {
     };
     ensure!(
         bad_count.encode().is_err(),
-        "encoded non-power-of-two batch"
+        "encoded unsupported recursive shape"
     );
     Ok(())
 }

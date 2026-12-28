@@ -4,16 +4,17 @@
 use crate::{
     sha256_hash::{Digest, InputNote, OutputNote},
     spend_air::{F, Hash, Sha256Spend, Sha256SpendAir, public_values},
+    statement,
 };
 use anyhow::{Context, Result, ensure};
-use p3_circuit_prover::{ConstraintProfile, TablePacking};
+use p3_circuit_prover::{BatchStarkProof, CircuitVerifier, ConstraintProfile, TablePacking};
 use p3_field::PrimeField32;
 use p3_recursion::{
-    BatchOnly, FriRecursionBackend, Poseidon2Config, ProveNextLayerParams,
-    TrustedPreparedAggregation, TrustedPreparedInput, TrustedPreparedSource,
+    BatchOnly, FriRecursionBackend, FriRecursionBackendForExt, Poseidon2Config,
+    ProveNextLayerParams, TrustedPreparedAggregation, TrustedPreparedInput, TrustedPreparedSource,
     artifact::{
         ArtifactLimits, CanonicalStatement, ExpectedVerifierArtifact, PortableArtifactExport,
-        PortableArtifactImport, TypedArtifactVerifier,
+        PortableVerifier,
     },
     builtin_config::{
         FriConfigV1, KoalaBearD4Poseidon2BinaryConfig, KoalaBearD4Poseidon2RandomCodewordConfig,
@@ -28,8 +29,7 @@ pub type LeafConfig = KoalaBearD4Poseidon2RandomCodewordConfig<StdRng>;
 pub type AggConfig = KoalaBearD4Poseidon2BinaryConfig;
 pub type LeafProof = UniProof<LeafConfig>;
 
-/// each leaf has two output slots. a withdrawal uses change and a zero-value slot.
-/// the withdrawal request itself is public.
+/// Two private deliveries per payment. Terminal claims have no delivery.
 pub const LEAF_OUTPUTS: usize = 2;
 
 /// Local ZK Hiding FRI leaf config:
@@ -69,23 +69,67 @@ pub fn agg_mid_descriptor() -> FriConfigV1 {
     )
 }
 
-/// Final L1-published recursive aggregation FRI config (root proof):
-/// rate 1/64 (`log_blowup = 6`), 18 queries, arity-8 folding, cap height 3, 20-bit grinding
-/// => 128-bit conjectured FRI soundness. the carrier checks actual reveal weight.
-pub fn agg_root_descriptor() -> FriConfigV1 {
-    FriConfigV1::new(
-        SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
-        6,  // log_blowup (rate 1/64 -> 18 queries)
-        4,  // log_final_poly_len
-        3,  // max_log_arity (arity-8 folding)
-        18, // num_queries (18 * 6 + 20 = 128 bits conjectured)
-        0,  // commit_pow_bits
-        20, // query_pow_bits
-        3,  // input_cap_height
-        3,  // commit_cap_height
-        0,  // num_random_codewords
-        0,  // salt_elements
-    )
+/// A choice of final merge and transport. All profiles use the same
+/// private spends, intermediate proofs and ordered public statement.
+/// Dense shares Compact's verifier and changes only its wire encoding.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Root {
+    Balanced,
+    Compact,
+    Dense,
+}
+
+#[derive(Clone, Copy)]
+enum Layer {
+    Inner,
+    Final(Root),
+}
+
+impl Layer {
+    fn config(self) -> Result<AggConfig> {
+        let desc = match self {
+            Self::Inner => agg_mid_descriptor(),
+            Self::Final(root) => root.descriptor(),
+        };
+        koala_bear_d4_poseidon2_binary(&desc, &artifact_limits().verifier)
+            .map_err(|e| anyhow::anyhow!("aggregation config: {e:?}"))
+    }
+
+    fn packing(self) -> TablePacking {
+        match self {
+            Self::Final(Root::Compact | Root::Dense) => {
+                TablePacking::new(1, 2).with_min_trace_height(2048)
+            }
+            _ => TablePacking::new(2, 2).with_min_trace_height(32),
+        }
+    }
+}
+
+impl Root {
+    pub fn descriptor(self) -> FriConfigV1 {
+        // Keep the same conjectured FRI target. Neither this arithmetic
+        // nor a successful round establishes end-to-end security.
+        let (rate, last, queries, grind, cap) = match self {
+            Self::Balanced => (6, 4, 18, 20, 3),
+            Self::Compact | Self::Dense => (7, 5, 15, 23, 0),
+        };
+        FriConfigV1::new(
+            SuiteIdV1::KoalaBearD4Poseidon2BinaryFri,
+            rate,
+            last,
+            3,
+            queries,
+            0,
+            grind,
+            cap,
+            cap,
+            0,
+            0,
+        )
+    }
 }
 
 pub fn artifact_limits() -> ArtifactLimits {
@@ -111,18 +155,6 @@ pub fn make_leaf_config(seed: [u8; 32]) -> Result<LeafConfig> {
     .map_err(|e| anyhow::anyhow!("leaf config: {e:?}"))
 }
 
-pub fn make_agg_mid_config() -> Result<AggConfig> {
-    let limits = artifact_limits();
-    koala_bear_d4_poseidon2_binary(&agg_mid_descriptor(), &limits.verifier)
-        .map_err(|e| anyhow::anyhow!("agg mid config: {e:?}"))
-}
-
-pub fn make_agg_root_config() -> Result<AggConfig> {
-    let limits = artifact_limits();
-    koala_bear_d4_poseidon2_binary(&agg_root_descriptor(), &limits.verifier)
-        .map_err(|e| anyhow::anyhow!("agg root config: {e:?}"))
-}
-
 /// Canonical little-endian byte encoding of a KoalaBear public statement.
 pub fn encode_statement(pis: &[F]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pis.len() * 4);
@@ -132,32 +164,93 @@ pub fn encode_statement(pis: &[F]) -> Vec<u8> {
     out
 }
 
-/// One user's local zero-knowledge spend proof + public statement (no secrets attached).
+/// Every node merges verified proofs of the same relation. Keep relation and
+/// arity separate from the number of real transactions in the public list.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    Transfer,
+    Withdrawal,
+    CombinedWithdrawal,
+    CombinedTransfer,
+}
+
+impl Shape {
+    pub const ALL: [Self; 4] = [
+        Self::Transfer,
+        Self::Withdrawal,
+        Self::CombinedWithdrawal,
+        Self::CombinedTransfer,
+    ];
+
+    pub fn is_payment(self) -> bool {
+        self.dimensions().1 == LEAF_OUTPUTS
+    }
+
+    pub fn from_counts(inputs: usize, outputs: usize) -> Result<Self> {
+        match (inputs, outputs) {
+            (1, LEAF_OUTPUTS) => Ok(Self::Transfer),
+            (2, LEAF_OUTPUTS) => Ok(Self::CombinedTransfer),
+            (1, 0) => Ok(Self::Withdrawal),
+            (2, 0) => Ok(Self::CombinedWithdrawal),
+            _ => anyhow::bail!("unsupported recursive spend shape"),
+        }
+    }
+
+    pub fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::Transfer => (1, LEAF_OUTPUTS),
+            Self::CombinedTransfer => (2, LEAF_OUTPUTS),
+            Self::Withdrawal => (1, 0),
+            Self::CombinedWithdrawal => (2, 0),
+        }
+    }
+
+    fn air(self) -> Result<Sha256SpendAir> {
+        let (m, n) = self.dimensions();
+        Sha256SpendAir::new_multi(m, n)
+    }
+}
+
+/// One user's local proof and public fields. No secret opening is sent to the merger.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct LocalSpendProof {
+    pub shape: Shape,
     pub public_inputs: Vec<F>,
     pub proof: LeafProof,
 }
 
-/// Prove one user's pure-SHA-256 spend (transfer or withdrawal) locally with ZK Hiding FRI.
+impl LocalSpendProof {
+    fn input(&self) -> TrustedPreparedInput<'_, LeafConfig> {
+        TrustedPreparedInput::UniStark {
+            proof: &self.proof,
+            public_inputs: &self.public_inputs,
+        }
+    }
+}
+
 pub fn prove_local_spend(
     root: &Digest,
     spend: &Sha256Spend,
     memo_hash: &Hash,
-    input: &InputNote,
+    inputs: &[InputNote],
     outputs: &[OutputNote],
     entropy: [u8; 32],
 ) -> Result<LocalSpendProof> {
     ensure!(
-        outputs.len() == LEAF_OUTPUTS && spend.commitments.len() == LEAF_OUTPUTS,
-        "recursive leaf expects {LEAF_OUTPUTS} outputs"
+        outputs.len() == spend.commitments.len()
+            && inputs.len() == 1 + usize::from(spend.second_nullifier.is_some()),
+        "recursive input or output count changed"
     );
-    let air = Sha256SpendAir::new(LEAF_OUTPUTS)?;
+    let shape = Shape::from_counts(inputs.len(), outputs.len())?;
+    let air = shape.air()?;
     let exit_total = spend
         .fee
         .checked_add(spend.payout_sats)
         .context("exit total overflow")?;
-    let trace = air.trace(input, outputs, exit_total)?;
+    let trace = air.trace_multi(inputs, outputs, exit_total)?;
     let pis = public_values(root, spend, memo_hash)?;
     let cfg = make_leaf_config(entropy)?;
     let proof = prove(&cfg, &air, trace, &pis)
@@ -165,6 +258,7 @@ pub fn prove_local_spend(
     verify(&cfg, &air, &proof, &pis)
         .map_err(|e| anyhow::anyhow!("local ZK spend self-check failed: {e:?}"))?;
     Ok(LocalSpendProof {
+        shape,
         public_inputs: pis,
         proof,
     })
@@ -190,16 +284,15 @@ impl AggregatedBundle {
         expected_statement: &[F],
     ) -> Result<()> {
         let limits = artifact_limits();
-        let typed = TypedArtifactVerifier::<AggConfig>::decode_with_config(
-            make_agg_root_config()?,
+        let verifier = PortableVerifier::decode(
             verifier_bytes,
             ExpectedVerifierArtifact::from_trusted_bytes(expected_verifier_bytes),
             limits,
         )
         .map_err(|e| anyhow::anyhow!("decode aggregated verifier: {e:?}"))?;
         let stmt_bytes = encode_statement(expected_statement);
-        typed
-            .import_proof(
+        verifier
+            .verify_encoded(
                 proof_bytes,
                 CanonicalStatement::new(&stmt_bytes, expected_statement.len()),
             )
@@ -208,147 +301,244 @@ impl AggregatedBundle {
     }
 }
 
-/// fold a power-of-two batch of local proofs and their public statements.
-pub fn aggregate_tree(leaves: &[LocalSpendProof]) -> Result<AggregatedBundle> {
-    let n = leaves.len();
-    ensure!(
-        n >= 2 && n.is_power_of_two(),
-        "batch size must be a power of two >= 2, got {n}"
-    );
-    let air = Sha256SpendAir::new(LEAF_OUTPUTS)?;
-    let leaf_verify_cfg = make_leaf_config([0u8; 32])?;
-    let fri_backend = FriRecursionBackend::<16, 8, _>::new(Poseidon2Config::KOALA_BEAR_D4_W16)
-        .for_extension_degree::<4>();
-    let params = ProveNextLayerParams {
-        table_packing: TablePacking::new(2, 2).with_min_trace_height(32),
-        constraint_profile: ConstraintProfile::RecursionOptimized,
-    };
-    let limits = artifact_limits();
+type Backend = FriRecursionBackendForExt<4>;
+type Verifier = CircuitVerifier<AggConfig>;
+type LeafMerger<'a> = TrustedPreparedAggregation<
+    'a,
+    'a,
+    LeafConfig,
+    AggConfig,
+    Sha256SpendAir,
+    Sha256SpendAir,
+    Backend,
+    4,
+>;
+type BranchMerger = TrustedPreparedAggregation<
+    'static,
+    'static,
+    AggConfig,
+    AggConfig,
+    BatchOnly,
+    BatchOnly,
+    Backend,
+    4,
+>;
+const PERM: Poseidon2Config = Poseidon2Config::KOALA_BEAR_D4_W16;
 
-    // Layer 1: fold N ZK Hiding FRI leaves -> N/2 BatchStark proofs (prepared once).
-    let l1_is_root = n == 2;
-    let l1_out_cfg = if l1_is_root {
-        make_agg_root_config()?
-    } else {
-        make_agg_mid_config()?
-    };
-    let l1_owner = TrustedPreparedAggregation::<
-        LeafConfig,
-        AggConfig,
-        Sha256SpendAir,
-        Sha256SpendAir,
-        _,
-        4,
-    >::new(
-        TrustedPreparedSource::UniStark {
-            config: leaf_verify_cfg.clone(),
-            air: &air,
-            preprocessed_commit: None,
-            proof: &leaves[0].proof,
-            public_inputs: &leaves[0].public_inputs,
-        },
-        TrustedPreparedSource::UniStark {
-            config: leaf_verify_cfg,
-            air: &air,
-            preprocessed_commit: None,
-            proof: &leaves[1].proof,
-            public_inputs: &leaves[1].public_inputs,
-        },
-        l1_out_cfg,
-        fri_backend.clone(),
-        params.clone(),
-    )
-    .map_err(|e| anyhow::anyhow!("prepare L1 aggregator: {e:?}"))?;
+struct Branch {
+    proof: BatchStarkProof<AggConfig>,
+    statement: Vec<F>,
+}
 
-    let mut cur_verifier = l1_owner.verifier();
-    let mut cur_layer = Vec::with_capacity(n / 2);
-    for [left, right] in leaves.as_chunks::<2>().0 {
-        let mut stmt = left.public_inputs.clone();
-        stmt.extend_from_slice(&right.public_inputs);
-        let out = l1_owner
-            .prove(
-                TrustedPreparedInput::UniStark {
-                    proof: &left.proof,
-                    public_inputs: &left.public_inputs,
-                },
-                TrustedPreparedInput::UniStark {
-                    proof: &right.proof,
-                    public_inputs: &right.public_inputs,
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("prove L1 pair: {e:?}"))?;
-        cur_verifier
-            .verify(&out.0, &stmt)
-            .map_err(|e| anyhow::anyhow!("verify L1 pair: {e:?}"))?;
-        cur_layer.push((out.0, stmt));
-    }
-    drop(l1_owner);
-
-    // Layer 2..k: fold binary tree until ONE single root proof remains.
-    let mut depth = 2usize;
-    while cur_layer.len() > 1 {
-        let is_root = cur_layer.len() == 2;
-        let out_cfg = if is_root {
-            make_agg_root_config()?
-        } else {
-            make_agg_mid_config()?
-        };
-        let owner =
-            TrustedPreparedAggregation::<AggConfig, AggConfig, BatchOnly, BatchOnly, _, 4>::new(
-                TrustedPreparedSource::BatchStark {
-                    verifier: cur_verifier.clone(),
-                    proof: &cur_layer[0].0,
-                    statement: &cur_layer[0].1,
-                },
-                TrustedPreparedSource::BatchStark {
-                    verifier: cur_verifier,
-                    proof: &cur_layer[1].0,
-                    statement: &cur_layer[1].1,
-                },
-                out_cfg,
-                fri_backend.clone(),
-                params.clone(),
-            )
-            .map_err(|e| anyhow::anyhow!("prepare L{depth} aggregator: {e:?}"))?;
-
-        let next_verifier = owner.verifier();
-        let mut next_layer = Vec::with_capacity(cur_layer.len() / 2);
-        for [left, right] in cur_layer.as_chunks::<2>().0 {
-            let mut stmt = left.1.clone();
-            stmt.extend_from_slice(&right.1);
-            let out = owner
-                .prove(
-                    TrustedPreparedInput::BatchStark {
-                        proof: &left.0,
-                        statement: &left.1,
-                    },
-                    TrustedPreparedInput::BatchStark {
-                        proof: &right.0,
-                        statement: &right.1,
-                    },
-                )
-                .map_err(|e| anyhow::anyhow!("prove L{depth} pair: {e:?}"))?;
-            next_verifier
-                .verify(&out.0, &stmt)
-                .map_err(|e| anyhow::anyhow!("verify L{depth} pair: {e:?}"))?;
-            next_layer.push((out.0, stmt));
+impl Branch {
+    fn input(&self) -> TrustedPreparedInput<'_, AggConfig> {
+        TrustedPreparedInput::BatchStark {
+            proof: &self.proof,
+            statement: &self.statement,
         }
-        cur_verifier = next_verifier;
-        cur_layer = next_layer;
-        depth += 1;
     }
 
-    let (root_proof, root_stmt) = cur_layer.pop().context("missing root proof")?;
-    let verifier_bytes = cur_verifier
-        .encode_verifier_artifact(limits)
-        .map_err(|e| anyhow::anyhow!("encode root verifier: {e:?}"))?;
-    let proof_bytes = cur_verifier
-        .encode_proof_artifact(&root_proof, limits)
+    fn checked(
+        verifier: &Verifier,
+        proof: BatchStarkProof<AggConfig>,
+        level: usize,
+        left: &[F],
+        right: &[F],
+    ) -> Result<Self> {
+        let statement = statement::merge(level, left, right);
+        verifier
+            .verify(&proof, &statement)
+            .map_err(|e| anyhow::anyhow!("verify aggregation layer {level}: {e:?}"))?;
+        Ok(Self { proof, statement })
+    }
+}
+
+fn settings(layer: Layer) -> (Backend, ProveNextLayerParams) {
+    (
+        FriRecursionBackend::<16, 8, _>::new(PERM).for_extension_degree::<4>(),
+        ProveNextLayerParams {
+            table_packing: layer.packing(),
+            constraint_profile: ConstraintProfile::RecursionOptimized,
+        },
+    )
+}
+
+fn leaf_merger<'a>(
+    air: &'a Sha256SpendAir,
+    sample: &LocalSpendProof,
+    layer: Layer,
+) -> Result<LeafMerger<'a>> {
+    let (backend, params) = settings(layer);
+    let cfg = make_leaf_config([0; 32])?;
+    let child = || TrustedPreparedSource::UniStark {
+        config: cfg.clone(),
+        air,
+        preprocessed_commit: None,
+        proof: &sample.proof,
+        public_inputs: &sample.public_inputs,
+    };
+    LeafMerger::new_hashed(
+        child(),
+        child(),
+        layer.config()?,
+        backend,
+        params,
+        PERM,
+        statement::node_tag(1),
+    )
+    .map_err(|e| anyhow::anyhow!("prepare spend pair: {e:?}"))
+}
+
+fn branch_merger(
+    verifier: &Verifier,
+    sample: &Branch,
+    level: usize,
+    layer: Layer,
+) -> Result<BranchMerger> {
+    let (backend, params) = settings(layer);
+    let child = || TrustedPreparedSource::BatchStark {
+        verifier: verifier.clone(),
+        proof: &sample.proof,
+        statement: &sample.statement,
+    };
+    BranchMerger::new_hashed(
+        child(),
+        child(),
+        layer.config()?,
+        backend,
+        params,
+        PERM,
+        statement::node_tag(level),
+    )
+    .map_err(|e| anyhow::anyhow!("prepare aggregation layer {level}: {e:?}"))
+}
+
+fn merge_leaves(
+    owner: &LeafMerger<'_>,
+    verifier: &Verifier,
+    left: &LocalSpendProof,
+    right: &LocalSpendProof,
+) -> Result<Branch> {
+    let proof = owner
+        .prove(left.input(), right.input())
+        .map_err(|e| anyhow::anyhow!("merge spend proofs: {e:?}"))?;
+    Branch::checked(
+        verifier,
+        proof.0,
+        1,
+        &left.public_inputs,
+        &right.public_inputs,
+    )
+}
+
+fn merge_branches(
+    owner: &BranchMerger,
+    verifier: &Verifier,
+    level: usize,
+    left: &Branch,
+    right: &Branch,
+) -> Result<Branch> {
+    let proof = owner
+        .prove(left.input(), right.input())
+        .map_err(|e| anyhow::anyhow!("merge layer {level}: {e:?}"))?;
+    Branch::checked(verifier, proof.0, level, &left.statement, &right.statement)
+}
+
+fn verifier_bytes(v: &Verifier) -> Result<Vec<u8>> {
+    v.encode_verifier_artifact(artifact_limits())
+        .map_err(|e| anyhow::anyhow!("encode verifier: {e:?}"))
+}
+
+/// Compile trusted verifier material from a local sample of a known relation.
+/// Only the setup tool calls this. Readers never derive trust from a publisher.
+/// The sample is reused to instantiate each level, without paying for a full
+/// tree of identical children. These proofs never enter a payment transcript.
+pub fn compile_verifiers(profile: Root, sample: &LocalSpendProof) -> Result<Vec<Pin>> {
+    let shape = sample.shape;
+    let air = shape.air()?;
+    let mut pins = vec![Pin::new(
+        shape,
+        2,
+        &leaf_merger(&air, sample, Layer::Final(profile))?.verifier(),
+    )?];
+    let owner = leaf_merger(&air, sample, Layer::Inner)?;
+    let mut verifier = owner.verifier();
+    let mut branch = merge_leaves(&owner, &verifier, sample, sample)?;
+    drop(owner);
+    for level in 2..=statement::MAX_LEAVES.ilog2() as usize {
+        let width = 1 << level;
+        let root = branch_merger(&verifier, &branch, level, Layer::Final(profile))?;
+        pins.push(Pin::new(shape, width, &root.verifier())?);
+        drop(root);
+        if width == statement::MAX_LEAVES {
+            break;
+        }
+        let owner = branch_merger(&verifier, &branch, level, Layer::Inner)?;
+        verifier = owner.verifier();
+        branch = merge_branches(&owner, &verifier, level, &branch, &branch)?;
+    }
+    Ok(pins)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pin {
+    pub shape: Shape,
+    pub width: usize,
+    pub verifier: String,
+}
+impl Pin {
+    fn new(shape: Shape, width: usize, v: &Verifier) -> Result<Self> {
+        Ok(Self {
+            shape,
+            width,
+            verifier: hex::encode(verifier_bytes(v)?),
+        })
+    }
+}
+
+/// Fold the ordered real spends. The last node of an odd layer pairs with
+/// itself. The statement, duplicate-marker check and debits use the same list.
+pub fn aggregate_tree(profile: Root, leaves: &[LocalSpendProof]) -> Result<AggregatedBundle> {
+    let n = leaves.len();
+    let width = statement::width(n)?;
+    let shape = leaves[0].shape;
+    ensure!(
+        leaves.iter().all(|l| l.shape == shape),
+        "mixed proof relations"
+    );
+    let air = shape.air()?;
+    let output = |root| {
+        if root {
+            Layer::Final(profile)
+        } else {
+            Layer::Inner
+        }
+    };
+    let owner = leaf_merger(&air, &leaves[0], output(width == 2))?;
+    let mut verifier = owner.verifier();
+    let mut layer = leaves
+        .chunks(2)
+        .map(|pair| merge_leaves(&owner, &verifier, &pair[0], pair.last().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    drop(owner);
+    for level in 2..=width.ilog2() as usize {
+        let owner = branch_merger(&verifier, &layer[0], level, output(layer.len() == 2))?;
+        verifier = owner.verifier();
+        layer = layer
+            .chunks(2)
+            .map(|pair| merge_branches(&owner, &verifier, level, &pair[0], pair.last().unwrap()))
+            .collect::<Result<Vec<_>>>()?;
+    }
+    let root = layer.pop().context("empty aggregation")?;
+    let verifier_bytes = verifier_bytes(&verifier)?;
+    let proof_bytes = verifier
+        .encode_proof_artifact(&root.proof, artifact_limits())
         .map_err(|e| anyhow::anyhow!("encode root proof: {e:?}"))?;
     Ok(AggregatedBundle {
         num_spends: n,
         verifier_bytes,
         proof_bytes,
-        statement: root_stmt,
+        statement: root.statement,
     })
 }

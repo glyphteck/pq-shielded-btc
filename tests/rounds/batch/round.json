@@ -1,0 +1,19 @@
+{
+  "wallets": [
+    { "name": "alice", "deposit_sats": 1000000 },
+    { "name": "bob", "deposit_sats": 1000000 },
+    { "name": "charlie", "deposit_sats": 1000000 },
+    { "name": "dana", "deposit_sats": 0 }
+  ],
+  "refunds": [314159],
+  "publisher": "service",
+  "carrier": "p2wsh",
+  "padding": "bucket",
+  "proof": "balanced",
+  "deposit": "encrypted",
+  "delivery": "payment",
+  "minimum_groups": { "deposits": 3, "transfers": 2, "withdrawals": 4 },
+  "windows": [3, 2],
+  "withdrawals": 4,
+  "publication_bytes": 588000
+}

@@ -5,7 +5,8 @@ use std::{fs::File, io::Read, path::Path};
 
 const LIMIT: u64 = 16 * 1024 * 1024;
 
-fn save(path: &Path, bundle: &impl Serialize) -> Result<()> {
+/// Atomically publish a bounded public file without replacing an existing one.
+pub fn save(path: &Path, bundle: &impl Serialize) -> Result<()> {
     let dir = path.parent().context("output dir")?;
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -22,7 +23,6 @@ fn save(path: &Path, bundle: &impl Serialize) -> Result<()> {
     output.persist_noclobber(path)?;
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
-    println!("public regtest blocks saved to {}", path.display());
     Ok(())
 }
 
@@ -48,6 +48,8 @@ pub fn create<T: Serialize>(
     Store::run(profile, path, |store| {
         let transcript = generate(store)?;
         replay(&transcript)?;
-        save(path, &transcript)
+        save(path, &transcript)?;
+        println!("public regtest blocks saved to {}", path.display());
+        Ok(())
     })
 }

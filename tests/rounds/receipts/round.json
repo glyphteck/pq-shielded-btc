@@ -1,0 +1,23 @@
+{
+  "wallets": [
+    {
+      "name": "alice",
+      "deposit_sats": 1200000
+    },
+    {
+      "name": "bob",
+      "deposit_sats": 0
+    }
+  ],
+  "refunds": [],
+  "publisher": "direct",
+  "carrier": "taproot",
+  "padding": "bucket",
+  "proof": "compact",
+  "deposit": "encrypted",
+  "delivery": "payment_change",
+  "minimum_groups": { "deposits": 1, "transfers": 1, "withdrawals": 3 },
+  "windows": [1, 1, 1, 1, 1],
+  "withdrawals": 3,
+  "publication_bytes": 1310720
+}

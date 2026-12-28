@@ -5,6 +5,7 @@ use glyphteck_binding::{Context, Hash};
 use glyphteck_payments::{Payment, Request};
 pub use glyphteck_prover::Program;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::{env, fs, path::PathBuf, time::Instant};
 use zeroize::Zeroizing;
 
@@ -40,13 +41,20 @@ pub struct Programs {
 impl Programs {
     fn build() -> Result<Self> {
         Ok(Self {
-            pool: read("shielded-pool")?,
-            split: read("shielded-split")?,
+            pool: read(
+                "shielded-pool",
+                "f65e96ff14455de74d2ed32c3512efd9db7428b8dccbe18d61d07bf01949de30",
+            )?,
+            split: read(
+                "shielded-split",
+                "c9e1623dc90fbadec58e2da2a8dee241f638f247e0349aab26656e408cfce8f4",
+            )?,
         })
     }
 
+    /// A successful command certifies exactly the pair the wallet would use.
     pub fn print_ids() -> Result<()> {
-        let apps = Self::build()?;
+        let apps = Self::pinned()?;
         let names = Names {
             pool: hex::encode(apps.pool.id()),
             split: hex::encode(apps.split.id()),
@@ -73,10 +81,18 @@ impl Programs {
     }
 }
 
-fn read(label: &str) -> Result<Program> {
+// Check the complete build product as well as its executable image.
+// The consensus verifier still uses the original program identifiers.
+fn read(label: &str, expected: &str) -> Result<Program> {
     let dir =
         PathBuf::from(env::var_os("GLYPHTECK_PROGRAMS").context("missing program directory")?);
-    Program::from_elf(&fs::read(dir.join(label))?)
+    let bytes = fs::read(dir.join(label))?;
+    let digest = hex::encode(Sha256::digest(&bytes));
+    ensure!(
+        digest == expected,
+        "{label} ELF mismatch: built {digest}, expected {expected}"
+    );
+    Program::from_elf(&bytes)
 }
 
 pub fn authorize<S: Payment>(

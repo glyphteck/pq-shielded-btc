@@ -9,7 +9,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bitcoin::{Address, BlockHash, Network, Transaction};
 use glyphteck_binding::Hash;
-use glyphteck_delivery::recovery::Store;
+use glyphteck_delivery::{
+    ReceivedNote,
+    recovery::{Backup, Store},
+    tracking::TrackedBalance,
+};
 use glyphteck_payments::{
     Delivery,
     pool::{self, Deposit, Pool},
@@ -18,10 +22,11 @@ use glyphteck_payments::{
 use glyphteck_regtest::{Coin, Engine, Publication, RegtestNode as Node};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 mod plan;
 mod reader;
-pub use plan::create;
+pub use plan::{PoolQuote, create, quote};
 pub(crate) use plan::{check_deposit, check_payout};
 use reader::History;
 #[cfg(test)]
@@ -36,6 +41,32 @@ pub(crate) const HALVING_INTERVAL: u32 = 150;
 #[serde(deny_unknown_fields)]
 pub struct Round {
     blocks: Vec<String>,
+}
+
+/// The pool ledger of a checked recording. The independent split program
+/// has no entries in this history. No wallet data is sent to the node.
+pub struct VerifiedPool(Ledger);
+
+impl VerifiedPool {
+    pub fn incoming_history(&self, view: &crate::IncomingView) -> Result<Vec<ReceivedNote>> {
+        view.history(&self.0.tip.state, &self.0.deliveries)
+    }
+
+    /// Run on the spending device. This reveals the markers of all current
+    /// receipts. Give only the encrypted grant to a trusted incoming viewer.
+    pub fn export_tracking(&self, owner_backup: &Backup) -> Result<Zeroizing<Vec<u8>>> {
+        crate::wallet::Wallet::recover(owner_backup)?
+            .export_tracking(&self.0.tip.state, &self.0.deliveries)
+    }
+
+    /// A balance at this recording's tip. Later receipts need a new grant.
+    pub fn tracked_balance(
+        &self,
+        view: &crate::IncomingView,
+        grant: &Backup,
+    ) -> Result<TrackedBalance> {
+        view.tracked_balance(&self.0.tip.state, &self.0.deliveries, grant)
+    }
 }
 
 pub(crate) struct Ledger {
@@ -88,6 +119,19 @@ impl Ledger {
         who.check(&self.tip, &self.deliveries, expected)
     }
 
+    /// Each private merge replaces two positive notes with one positive note
+    /// and a padded delivery. Keep the final pair for the requested spend.
+    fn consolidate(&mut self, node: &Node, owner: &Account, merges: usize) -> Result<()> {
+        for remaining in (1..=merges).rev() {
+            self.check(owner, Expected::Notes(remaining + 2))?;
+            self.pay(node, owner, Intent::Consolidate)?;
+        }
+        if merges > 0 {
+            self.check(owner, Expected::Notes(2))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn pay(
         &mut self,
         node: &Node,
@@ -96,6 +140,7 @@ impl Ledger {
     ) -> Result<Transaction> {
         let expected = match &intent {
             Intent::Pay { withdrawal, .. } => Some(*withdrawal),
+            Intent::Consolidate => Some(None),
             Intent::Close => None,
         };
         let tx = payer.spend(&self.tip, &self.deliveries, intent)?;
@@ -143,7 +188,10 @@ pub(crate) fn fund(store: &Store, count: u32) -> Result<(Node, Vec<Account>, Vec
 }
 
 pub(crate) fn restore_pool(node: &Node) -> Result<Ledger> {
-    History::read(node)?.pool.context("missing pool")
+    History::default()
+        .extend(node)?
+        .pool
+        .context("missing pool")
 }
 
 pub(crate) fn payout_key(owner: &Account, tx: &Transaction) -> Result<Key> {
@@ -230,14 +278,31 @@ impl Round {
     /// Validate the exact blocks on a new research node. All accounting
     /// comes from confirmed transactions and pinned program identities.
     pub fn replay(&self) -> Result<Receipt> {
-        let node = Node::import(Engine::Proof, &self.blocks)?;
-        ensure!(
-            node.blocks(u32::try_from(self.blocks.len())?)? == self.blocks,
-            "unexpected branch"
-        );
-        let history = History::read(&node)?;
-        let receipt = history.finish(&node)?;
+        Ok(self.verified()?.0)
+    }
+
+    fn checked(blocks: &[String]) -> Result<History> {
+        let node = Node::import(Engine::Proof, blocks)?;
+        let history = History::recording(&node, blocks)?;
         node.stop()?;
-        Ok(receipt)
+        Ok(history)
+    }
+
+    /// Inspect the pool at a caller-selected block, including before the
+    /// first withdrawal. Only this prefix is verified. No receipt is issued.
+    pub fn pool_at(&self, height: u32, tip: BlockHash) -> Result<VerifiedPool> {
+        let blocks = self
+            .blocks
+            .get(..height as usize)
+            .context("height beyond recording")?;
+        let history = Self::checked(blocks)?;
+        ensure!(history.point()? == (height, tip), "wrong pool checkpoint");
+        Ok(VerifiedPool(history.pool.context("missing pool")?))
+    }
+
+    /// Verify once for any number of local history and balance checks.
+    pub fn verified(&self) -> Result<(Receipt, VerifiedPool)> {
+        let (receipt, ledger) = Self::checked(&self.blocks)?.finish()?;
+        Ok((receipt, VerifiedPool(ledger)))
     }
 }

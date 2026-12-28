@@ -67,10 +67,11 @@ impl AmountRange {
 pub(crate) enum Intent {
     /// The coordinator supplies a range. The wallet chooses the amount.
     Pay {
-        to: Invoice,
-        range: AmountRange,
+        recipients: Vec<(Invoice, AmountRange)>,
         withdrawal: Option<u64>,
     },
+    /// Fund one private note from two, with no external payment or withdrawal.
+    Consolidate,
     /// Withdraw the entire local balance less the fee.
     Close,
 }
@@ -334,7 +335,6 @@ fn authorize(w: &Wallet, task: Action) -> Result<Transaction> {
             let tip = view.read::<Pool>(app.id())?;
             let history: Vec<Delivery> = borsh::from_slice(&view.deliveries)?;
             let notes = w.scan(&tip.state, &history)?;
-            ensure!((1..=2).contains(&notes.len()), "expected one or two inputs");
             let available = notes
                 .iter()
                 .try_fold(0u64, |sum, n| sum.checked_add(n.value))
@@ -342,18 +342,31 @@ fn authorize(w: &Wallet, task: Action) -> Result<Transaction> {
                 .context("insufficient payment balance")?;
             let (to, withdraw) = match intent {
                 Intent::Pay {
-                    to,
-                    range,
+                    recipients,
                     withdrawal,
                 } => {
                     let budget = available
                         .checked_sub(withdrawal.unwrap_or(0))
                         .context("insufficient funds after withdrawal")?;
-                    range.check(budget)?;
-                    let amount = OsRng.gen_range(range.min_sats..=range.max_sats);
-                    (Some((to.address()?, amount)), withdrawal)
+                    let paired = recipients.len() == 2;
+                    ensure!(
+                        (1..=2).contains(&recipients.len()),
+                        "invalid recipient count"
+                    );
+                    let mut to = Vec::new();
+                    for (invoice, range) in recipients {
+                        range.check(budget)?;
+                        ensure!(
+                            !paired || range.min_sats == range.max_sats,
+                            "two payments need exact amounts"
+                        );
+                        let amount = OsRng.gen_range(range.min_sats..=range.max_sats);
+                        to.push((invoice.address()?, amount));
+                    }
+                    (to, withdrawal)
                 }
-                Intent::Close => (None, Some(available)),
+                Intent::Consolidate => (Vec::new(), None),
+                Intent::Close => (Vec::new(), Some(available)),
             };
             let action = w.spend(&tip.state, notes, to, withdraw, PROOF_FEE)?;
             tip.construct(&app, action, None)

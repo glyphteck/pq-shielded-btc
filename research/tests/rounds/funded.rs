@@ -33,12 +33,46 @@ fn check_signature(tx: &Transaction, spent: &[bitcoin::TxOut]) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn both_programs_share_one_chain_and_only_their_expected_funding() -> Result<()> {
-    let round: Round = serde_json::from_slice(include_bytes!(concat!(
+fn recording() -> Result<Round> {
+    Round::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/fixtures/funded-regtest.json"
-    )))?;
+    ))
+}
+
+#[test]
+#[ignore = "requires glyphteck-proof-regtestd on PATH, no prover"]
+fn a_checked_pool_can_resume_from_before_the_first_payment() -> Result<()> {
+    let round = recording()?;
+    let node = Node::import(Engine::Proof, round.blocks())?;
+    let tip = node.tip()?;
+    let before = node.block(PAY - 1)?.block_hash();
+    let later = History::default().extend(&node)?;
+    let mut checkpoint = History::default();
+    node.check_rollback(PAY, |short| {
+        assert!(later.extend(short).is_err());
+        checkpoint = History::recording(short, &round.blocks[..PAY as usize - 1])?;
+        assert_eq!(checkpoint.point()?, (PAY - 1, before));
+        assert_eq!(checkpoint.pool.as_ref().unwrap().deliveries.len(), 4);
+        assert!(History::default().extend(short)?.finish().is_err());
+        Ok(())
+    })?;
+    let (receipt, restored) = checkpoint.extend(&node)?.finish()?;
+    assert_eq!((receipt.blocks, receipt.tip), (tip.0 as usize, tip.1));
+    assert_eq!((receipt.all.signatures, receipt.all.proofs), (9, 12));
+    assert!(restored.deliveries.len() > 4);
+    node.stop()?;
+
+    let snapshot = round.pool_at(PAY - 1, before)?;
+    assert_eq!(snapshot.0.deliveries.len(), 4);
+    assert!(round.pool_at(PAY - 1, tip.1).is_err());
+    assert!(round.pool_at(tip.0 + 1, tip.1).is_err());
+    Ok(())
+}
+
+#[test]
+fn both_programs_share_one_chain_and_only_their_expected_funding() -> Result<()> {
+    let round = recording()?;
     let images = Images::pinned()?;
     let tx = |h: u32| -> Result<Transaction> {
         let raw = hex::decode(&round.blocks[h as usize - 1])?;

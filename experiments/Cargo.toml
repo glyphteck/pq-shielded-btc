@@ -44,6 +44,12 @@ tempfile = "3"
 zeroize = "1"
 bdk_shrincs = { git = "https://github.com/shrincsnet/bdk-dev", rev = "6c7e049a3416cc3ff1b635511419d62daefa0aec" }
 hashcover = { git = "https://github.com/SatoshiPortal/rust-hashcover", rev = "4bc359327141ed93262d58527f11825824c990b5" }
+ark-ff = "0.5"
+sb-core = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sb-circuit = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sb-indexer = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sb-wallet = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
+sb-common = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
 sba-core = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
 sba-circuit = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }
 sba-indexer = { git = "https://github.com/77ph/shielded-bitcoin", rev = "d09a56c25adf96513f58e83c53472b8f7262ac2b" }

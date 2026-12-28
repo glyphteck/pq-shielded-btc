@@ -84,8 +84,7 @@ pub fn run(store: &glyphteck_delivery::recovery::Store, path: &std::path::Path) 
             &node,
             &owners[idx],
             Intent::Pay {
-                to: recipient.invoice()?,
-                range: plan.payment,
+                recipients: vec![(recipient.invoice()?, plan.payment)],
                 withdrawal: None,
             },
         )?;

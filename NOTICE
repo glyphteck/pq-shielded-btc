@@ -10,6 +10,10 @@ This project builds on the shielded-bitcoin research published by
 PostCryptum Research (https://github.com/77ph/shielded-bitcoin)
 under the Apache License, Version 2.0.
 Copyright 2026 PostCryptum Research (https://postcryptum.io/).
+The optional comparison client uses the upstream development protocols at
+https://github.com/77ph/shielded-bitcoin/tree/d09a56c25adf96513f58e83c53472b8f7262ac2b
+The public test profile in experiments/fixtures/signet-dev-3.json is from
+https://github.com/77ph/shielded-bitcoin/blob/f35d6be559f6b3472553459113b7617c82079b4c/deployments/signet-dev-3.json
 
 The optional research build adds a Glyphteck transaction proof patch to
 SHRINCSnet's Bitcoin Core fork with Hashstone. The upstream Bitcoin Core
@@ -41,4 +45,11 @@ The optional PQSB signing implementation is fetched separately for creation.
 The joint signature patch adapts the PQSB implementation by Espresso Systems.
 Copyright (c) 2026 Espresso Systems. See COPYING-pqsb for the MIT terms and
 their scope. See REPRODUCING.md for the source revision and local changes.
+
+The stock proof engine includes the library packages from Plonky3-recursion,
+MIT OR Apache-2.0. Licenses, sources and derivation are in vendor/.
+It adapts ordered statement aggregation from 77ph/shielded-bitcoin,
+Copyright 2026 PostCryptum Research (https://postcryptum.io/), Apache-2.0.
+The compact merge binds both child lengths and has no extra secret inputs.
+https://github.com/77ph/shielded-bitcoin/tree/0d5d54971ec917ecc3ba03751aedc09ffac94cf2/experiments/plonky3-transfer
 Third-party dependencies retain their respective copyrights and licenses.

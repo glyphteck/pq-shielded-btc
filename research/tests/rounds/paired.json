@@ -1,0 +1,13 @@
+{
+  "deposits": [{ "wallet": "alice", "sats": 3136000 }],
+  "payments": [
+    {
+      "from": "alice",
+      "recipients": [
+        { "to": "bob", "range": { "min_sats": 1000000, "max_sats": 1000000 } },
+        { "to": "charlie", "range": { "min_sats": 2000000, "max_sats": 2000000 } }
+      ]
+    }
+  ],
+  "withdrawals": ["charlie"]
+}

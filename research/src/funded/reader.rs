@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct History {
+    through: Option<(u32, bitcoin::BlockHash)>,
     pub pool: Option<Ledger>,
     pub split: Option<Locked<Split>>,
     pub issued: Option<[Delivery; 2]>,
@@ -38,11 +39,59 @@ pub(super) struct History {
 impl History {
     /// Partial histories are also used to restore wallets after a restart or
     /// reorganization. Only finish() can produce a complete public receipt.
-    pub fn read(node: &Node) -> Result<Self> {
+    pub fn extend(self, node: &Node) -> Result<Self> {
+        self.scan(node, |_, _| Ok(()))
+    }
+
+    /// Check the exact public bytes in the same pass that follows the coins.
+    pub fn recording(node: &Node, blocks: &[String]) -> Result<Self> {
+        let history = Self::default().scan(node, |height, block| {
+            ensure!(
+                blocks.get(height as usize - 1)
+                    == Some(&bitcoin::consensus::encode::serialize_hex(block)),
+                "unexpected branch at {height}"
+            );
+            Ok(())
+        })?;
+        ensure!(
+            history.point()?.0 as usize == blocks.len(),
+            "unexpected block count"
+        );
+        Ok(history)
+    }
+
+    pub fn point(&self) -> Result<(u32, bitcoin::BlockHash)> {
+        self.through.context("missing checked tip")
+    }
+
+    // Consume the checkpoint. A failed scan cannot leave partially applied
+    // transfers on a ledger that a caller can use for a balance.
+    fn scan(
+        mut self,
+        node: &Node,
+        mut check: impl FnMut(u32, &bitcoin::Block) -> Result<()>,
+    ) -> Result<Self> {
+        let selected = node.tip()?;
+        let (from, mut previous) = self.through.unwrap_or_else(|| {
+            (
+                0,
+                bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                    .block_hash(),
+            )
+        });
+        ensure!(from <= selected.0, "checkpoint above current tip");
         let images = Images::pinned()?;
-        let mut history = Self::default();
-        for h in 1..=node.height()? {
+        for index in from..selected.0 {
+            let h = index + 1;
             let block = node.block(h)?;
+            ensure!(
+                block.header.prev_blockhash == previous
+                    && block.check_merkle_root()
+                    && block.check_witness_commitment(),
+                "inconsistent regtest block at {h}"
+            );
+            check(h, &block)?;
+            previous = block.block_hash();
             let cb = block.txdata.first().context("empty block")?;
             ensure!(cb.is_coinbase());
             let funded = cb
@@ -58,30 +107,35 @@ impl History {
             );
             if funded {
                 ensure!(
-                    h == history.sources + 1 && h < HALVING_INTERVAL,
+                    h == self.sources + 1 && h < HALVING_INTERVAL,
                     "unexpected funding height"
                 );
                 let coin = Coin::at(cb, 0)?;
                 ensure!(coin.sats() == SUBSIDY, "unexpected subsidy");
-                history.sources += 1;
-                history.insert(coin.clone())?;
-                history.funding.push_back(coin);
+                self.sources += 1;
+                self.insert(coin.clone())?;
+                self.funding.push_back(coin);
             }
-            let active = h > history.sources + COINBASE_MATURITY;
+            let active = h > self.sources + COINBASE_MATURITY;
             ensure!(
                 block.txdata.len() == 1 + usize::from(active),
                 "unexpected transactions at {h}"
             );
             if active {
-                history
-                    .apply(h, &block.txdata[1], &images)
+                self.apply(h, &block.txdata[1], &images)
                     .with_context(|| format!("payment at {h}"))?;
             }
         }
-        for coin in history.live.values() {
-            ensure!(node.unspent(coin)?, "missing confirmed output");
+        ensure!(previous == selected.1, "wrong checkpoint or tip changed");
+        for coin in self.live.values() {
+            ensure!(
+                node.unspent_at(coin, selected.1)?,
+                "missing confirmed output"
+            );
         }
-        Ok(history)
+        ensure!(node.tip()? == selected, "tip changed during recovery");
+        self.through = Some(selected);
+        Ok(self)
     }
 
     fn insert(&mut self, coin: Coin) -> Result<()> {
@@ -229,7 +283,8 @@ impl History {
         Ok(())
     }
 
-    pub fn finish(self, node: &Node) -> Result<Receipt> {
+    pub fn finish(self) -> Result<(Receipt, Ledger)> {
+        let (height, tip) = self.point()?;
         let pool = self.pool.context("missing pool")?;
         if !self.funding.is_empty() || !self.pending.is_empty() || self.split.is_some() {
             bail!("incomplete funding, redemption or collection");
@@ -264,9 +319,8 @@ impl History {
             "missing payout"
         );
         let images = Images::pinned()?;
-        let height = node.height()?;
-        Ok(Receipt {
-            tip: node.block(height)?.block_hash(),
+        let receipt = Receipt {
+            tip,
             blocks: height as usize,
             spends: self.spends,
             publications: self.publications,
@@ -282,6 +336,7 @@ impl History {
             withdrawals: self.withdrawals,
             collections: self.collections,
             split: self.claims,
-        })
+        };
+        Ok((receipt, pool))
     }
 }

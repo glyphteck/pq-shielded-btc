@@ -19,6 +19,15 @@ const STATE: &[u8] = b"glyphteck/signing-decision/v1";
 /// The caller keeps this key separately from the encrypted snapshot.
 pub type Unlock = Zeroizing<[u8; 32]>;
 
+/// A read-only observation. Only decide() can resume an interrupted
+/// operation, after checking the request again under the exclusive lock.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SigningState {
+    Unused,
+    Pending,
+    Signed(Vec<u8>),
+}
+
 fn write(dir: &Path, name: &str, data: &[u8], replace: bool) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
@@ -121,6 +130,34 @@ impl Record {
         write(&self.live, "decision", &encoded, replace)
     }
 
+    fn result_slot(&self, name: &str, request: &[u8]) -> Result<(String, Vec<u8>)> {
+        component(name)?;
+        let slot = format!("result-{name}");
+        let mut context = aad(b"glyphteck/regtest/result/v1", &self.id);
+        context.extend(Sha256::digest(request));
+        context.extend(slot.as_bytes());
+        Ok((slot, context))
+    }
+
+    fn load_slot<T: DeserializeOwned>(&self, slot: &str, context: &[u8]) -> Result<Option<T>> {
+        let path = self.live.join(slot);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let data = fs::read(path)?;
+        let plain = super::open(&self.key, context, &data)
+            .context("saved operation does not match this request")?;
+        Ok(Some(crate::local::decode(&plain)?))
+    }
+
+    /// Read a previously committed result without creating a missing entry.
+    /// An absent file alone cannot establish freshness. Compare the observed
+    /// progress against a separately retained receipt.
+    pub fn recall<T: DeserializeOwned>(&self, name: &str, request: &[u8]) -> Result<Option<T>> {
+        let (slot, context) = self.result_slot(name, request)?;
+        self.load_slot(&slot, &context)
+    }
+
     /// Retain the exact outcome of a randomized operation. A named slot belongs
     /// to just one request. These results never replace the signing decision.
     pub fn remember<T: Serialize + DeserializeOwned>(
@@ -129,23 +166,47 @@ impl Record {
         request: &[u8],
         create: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        component(name)?;
-        let slot = format!("result-{name}");
-        let path = self.live.join(&slot);
-        let mut context = aad(b"glyphteck/regtest/result/v1", &self.id);
-        context.extend(Sha256::digest(request));
-        context.extend(slot.as_bytes());
-        if path.try_exists()? {
-            let data = fs::read(path)?;
-            let plain = super::open(&self.key, &context, &data)
-                .context("saved operation does not match this request")?;
-            return crate::local::decode(&plain);
+        let (slot, context) = self.result_slot(name, request)?;
+        if let Some(result) = self.load_slot(&slot, &context)? {
+            return Ok(result);
         }
         let result = create()?;
         let data = Zeroizing::new(crate::local::encode(&result)?);
         let encrypted = super::seal_bytes(&self.key, &context, data)?;
         write(&self.live, &slot, &encrypted, false)?;
         Ok(result)
+    }
+
+    /// A completed decision can be republished unchanged. An interrupted
+    /// signing operation must resume through decide() with the same request.
+    pub fn signing_state(&self) -> Result<SigningState> {
+        Self::state(&self.read()?)
+    }
+
+    /// Inspect one exact request without invoking the signer. None means
+    /// this key already committed to another request, even if interrupted.
+    /// Never disclose the fingerprint or bytes of the other transaction.
+    pub fn signing_state_for(&self, request: &[u8]) -> Result<Option<SigningState>> {
+        self.decision(&Sha256::digest(request))
+    }
+
+    fn decision(&self, intent: &[u8]) -> Result<Option<SigningState>> {
+        let state = self.read()?;
+        if let Some(saved) = state.get(..32)
+            && saved != intent
+        {
+            return Ok(None);
+        }
+        Self::state(&state).map(Some)
+    }
+
+    fn state(state: &[u8]) -> Result<SigningState> {
+        match state.len() {
+            0 => Ok(SigningState::Unused),
+            1..32 => bail!("invalid signing decision"),
+            32 => Ok(SigningState::Pending),
+            _ => Ok(SigningState::Signed(state[32..].to_vec())),
+        }
     }
 
     /// Keep an exclusive lock on a stable file across atomic replacements.
@@ -161,16 +222,12 @@ impl Record {
             .write(true)
             .open(self.live.join("owner"))?;
         guard.lock()?;
-        let state = self.read()?;
         let intent = Sha256::digest(request);
-        match state.len() {
-            0 => self.save(&intent, true)?,
-            n if n >= 32 && state[..32] == intent[..] => {
-                if n > 32 {
-                    return Ok(state[32..].to_vec());
-                }
-            }
-            _ => bail!("this one-time key already authorized a different request"),
+        match self.decision(&intent)? {
+            Some(SigningState::Unused) => self.save(&intent, true)?,
+            Some(SigningState::Pending) => {}
+            Some(SigningState::Signed(bytes)) => return Ok(bytes),
+            None => bail!("this one-time key already authorized a different request"),
         }
         let result = sign(&self.recover()?)?;
         ensure!(!result.is_empty(), "signer returned no transaction");
@@ -258,7 +315,49 @@ fn base() -> Result<PathBuf> {
 /// outside the portable snapshot. The OS user controls both in this demo.
 pub struct Store(PathBuf);
 
+/// A local group prepares its packets one wallet at a time. The controller
+/// waits for the whole group before reading any per-wallet response. These
+/// two files carry only OS locks, never keys, messages or timing records.
+pub struct Reservation {
+    _pending: File,
+    turn: File,
+}
+
+fn coordination_file(dir: &Path, name: &str) -> Result<File> {
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))?)
+}
+
+impl Reservation {
+    pub fn run<T>(self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.turn.lock()?;
+        work()
+    }
+}
+
 impl Store {
+    pub fn reserve(&self) -> Result<Reservation> {
+        let root = self.0.parent().context("wallet without a round")?;
+        let pending = coordination_file(root, "pending")?;
+        pending.lock_shared()?;
+        Ok(Reservation {
+            _pending: pending,
+            turn: coordination_file(root, "turn")?,
+        })
+    }
+
+    /// All workers register before any work is dispatched. A crashed worker
+    /// drops its reservation and still fails the caller's subsequent read.
+    pub fn wait_for_group(&self) -> Result<()> {
+        let pending = coordination_file(&self.0, "pending")?;
+        pending.lock()?;
+        Ok(())
+    }
+
     pub fn participant(&self, name: &str) -> Result<PathBuf> {
         component(name)?;
         let path = self.0.join(format!("participant-{name}"));
@@ -348,6 +447,22 @@ impl Store {
         output: &Path,
         operation: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
+        Self::session(profile, output, |store| {
+            operation(store)?;
+            fs::remove_dir_all(&store.0)?;
+            #[cfg(unix)]
+            File::open(base()?)?.sync_all()?;
+            Ok(())
+        })
+    }
+
+    /// Hold one writer across a step of a persistent test-network session.
+    /// A funded session must retain the spending keys after a successful step.
+    pub fn session<T>(
+        profile: &str,
+        output: &Path,
+        operation: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
         component(profile)?;
         let parent = output.parent().context("output directory")?;
         let folder = if parent.as_os_str().is_empty() {
@@ -372,20 +487,38 @@ impl Store {
             .open(root.join("active"))?;
         guard.try_lock().context("this round is already running")?;
         if resume {
-            eprintln!("resuming the saved {profile} regtest round");
+            eprintln!("resuming the saved {profile} round");
         }
-        let store = Self(root);
-        operation(&store)?;
-        fs::remove_dir_all(&store.0)?;
-        #[cfg(unix)]
-        File::open(home)?.sync_all()?;
-        Ok(())
+        operation(&Self(root))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_waits_for_every_reservation_and_serializes_work() -> Result<()> {
+        let home = TempDir::new()?;
+        let root = Store(home.path().to_owned());
+        let first = Store(root.participant("first")?).reserve()?;
+        let second = Store(root.participant("second")?).reserve()?;
+        let pending = coordination_file(&root.0, "pending")?;
+        let turn = coordination_file(&root.0, "turn")?;
+        first.run(|| {
+            assert!(turn.try_lock().is_err());
+            assert!(pending.try_lock().is_err());
+            Ok(())
+        })?;
+        assert!(pending.try_lock().is_err());
+        turn.try_lock()?;
+        turn.unlock()?;
+        // Dropping the last worker must also release a failed job's locks.
+        assert!(second.run::<()>(|| bail!("interrupted")).is_err());
+        pending.try_lock()?;
+        pending.unlock()?;
+        root.wait_for_group()
+    }
 
     #[test]
     fn a_new_wallet_process_must_find_the_same_records() -> Result<()> {
@@ -400,6 +533,16 @@ mod tests {
         }
         let device = Store(round.returning("recipient")?);
         let seed = device.existing("seed")?;
+        assert_eq!(
+            seed.reopen()?.recall::<Vec<u8>>("invoice", b"first")?,
+            Some(vec![12; 19])
+        );
+        assert_eq!(seed.reopen()?.recall::<Vec<u8>>("absent", b"first")?, None);
+        assert!(
+            seed.reopen()?
+                .recall::<Vec<u8>>("invoice", b"wrong")
+                .is_err()
+        );
         let saved: Vec<u8> = seed
             .reopen()?
             .remember("invoice", b"first", || unreachable!())?;
@@ -421,7 +564,18 @@ mod tests {
         let record = backup.reopen()?;
         let dir = &record.snapshot;
         let snapshot = fs::read(dir.join("backup"))?;
+        assert_eq!(record.signing_state()?, SigningState::Unused);
+        assert_eq!(
+            record.signing_state_for(b"invoice")?,
+            Some(SigningState::Unused)
+        );
         assert!(record.decide(b"invoice", |_| bail!("interrupted")).is_err());
+        assert_eq!(backup.reopen()?.signing_state()?, SigningState::Pending);
+        assert_eq!(
+            record.signing_state_for(b"invoice")?,
+            Some(SigningState::Pending)
+        );
+        assert_eq!(record.signing_state_for(b"different")?, None);
         assert!(
             backup
                 .reopen()?
@@ -429,7 +583,16 @@ mod tests {
                 .is_err()
         );
         let signed = record.decide(b"invoice", |_| Ok(b"original".to_vec()))?;
+        assert_eq!(
+            record.signing_state_for(b"invoice")?,
+            Some(SigningState::Signed(signed.clone()))
+        );
+        assert_eq!(record.signing_state_for(b"different")?, None);
         write(dir, "backup", &snapshot, true)?;
+        assert_eq!(
+            backup.reopen()?.signing_state()?,
+            SigningState::Signed(signed.clone())
+        );
         assert_eq!(
             backup.reopen()?.decide(b"invoice", |_| unreachable!())?,
             signed

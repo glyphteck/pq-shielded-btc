@@ -12,6 +12,9 @@ body:
       options:
         - stock core replay
         - public JSON receipt or independent block reader
+        - public signet inclusion and checkpointed light client
+        - witness publication cost per encrypted transfer
+        - recovery of a partially published settlement
         - private transfer and withdrawal comparison
         - stock core creation
         - SHRINCS and Hashstone vectors
@@ -41,6 +44,6 @@ body:
     id: observation
     attributes:
       label: what did you observe?
-      description: compare the tip, balances, fees or timings. include the first differing height if relevant. omit private data and raw logs.
+      description: compare the tip, balances, fees or timings. include the first differing height if relevant. keep watch lists, wallet sessions, signed packages and raw logs private.
     validations:
       required: true

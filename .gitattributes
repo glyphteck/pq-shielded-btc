@@ -1,7 +1,8 @@
 # Public fixture hashes cover the exact serialized bytes.
 fixtures/*.json text eol=lf
+experiments/fixtures/*.json text eol=lf
 research/fixtures/*.json text eol=lf
-fixtures/*.verifier binary
+vendor/plonky3/** linguist-vendored
 research/fixtures/*.bin binary
 
 # A unified diff uses a literal space for blank context, including its final line.

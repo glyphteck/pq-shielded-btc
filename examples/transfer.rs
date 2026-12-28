@@ -27,7 +27,7 @@ fn main() -> Result<()> {
     // A synthetic outpoint identifies this ledger. No bitcoin is deposited.
     let mut ledger = Ledger::open(OutPoint::null(), sender.deposit(deposit)?, rules)?;
     let wire = sender
-        .pay(&ledger, &receiver.delivery(None), payment)?
+        .pay(&ledger, &[(receiver.delivery(None), payment)])?
         .encode()?;
 
     // A reader uses the public envelope without access to either wallet.

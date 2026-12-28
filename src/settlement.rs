@@ -4,6 +4,7 @@ use crate::{
     ledger::{Envelope, Ledger, Payout, hash_domain},
     plan::Terms,
     pqsb::{Destination, Key, RATE, destination, fee, fee_share, pay, verify_payment},
+    witness::WitnessPlan,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, consensus::serialize, script::PushBytesBuf};
@@ -15,17 +16,20 @@ use std::collections::HashSet;
 mod private_payments;
 
 pub(crate) const SERVICE: u64 = 5_000;
-pub(crate) const FRAGMENT_BYTES: usize = 98_000;
 
-// The deposit envelope begins with 0. Fragment and distribution records use 1 and 2.
-const TAG: &[u8; 4] = b"gsn1";
-const HEADER: usize = TAG.len() + 2 + 32;
+// Deposits begin with the envelope kind. A settlement marker commits to
+// the complete padded transcript recovered from the parent outputs.
+const TAG: &[u8; 4] = b"gsn2";
 
-fn data(payload: Vec<u8>) -> Result<TxOut> {
+pub(crate) fn data(payload: Vec<u8>) -> Result<TxOut> {
     Ok(TxOut {
         value: Amount::ZERO,
         script_pubkey: ScriptBuf::new_op_return(PushBytesBuf::try_from(payload)?),
     })
+}
+
+pub(crate) fn marked(tx: &Transaction) -> bool {
+    read_data(tx).is_ok_and(|bytes| bytes.starts_with(TAG))
 }
 
 pub(crate) fn is_distribution(tx: &Transaction) -> bool {
@@ -44,7 +48,6 @@ fn withdrawals(payees: &[Payout], digest: &[u8; 32]) -> Result<Vec<TxOut>> {
 struct Quote {
     share: u64,
     publication: u64,
-    transit: Vec<u64>,
 }
 
 impl Quote {
@@ -60,21 +63,9 @@ impl Quote {
             &[0; 32],
         )?;
         let share = fee_share(terms.funders, &joint);
-        let mut outputs = vec![
-            pay([0; 32], SERVICE),
-            data(vec![0; HEADER + FRAGMENT_BYTES])?,
-        ];
-        let onward = fee(&outputs);
-        let transit = (1..terms.parts)
-            .rev()
-            .map(|i| SERVICE + i as u64 * onward)
-            .collect::<Vec<_>>();
-        outputs.insert(0, pay([0; 32], 0));
-        let publication = transit.first().copied().unwrap_or(SERVICE) + fee(&outputs);
         Ok(Self {
             share,
-            publication,
-            transit,
+            publication: terms.layout.cost()?,
         })
     }
 
@@ -96,7 +87,7 @@ impl Quote {
 }
 
 /// The size of a P2WSH change output is independent of its value.
-fn funded(
+pub(crate) fn funded(
     input: u64,
     mut fixed: Vec<TxOut>,
     change: Destination,
@@ -125,10 +116,14 @@ fn funded(
 
 /// All deposits have the same output sizes and fee schedule. Check the
 /// largest one against its regtest funding coin before creating any wallets.
-pub(crate) fn check_funding(terms: Terms, sats: u64) -> Result<()> {
+pub(crate) fn check_funding(
+    terms: Terms,
+    sats: u64,
+    kind: crate::ledger::DepositKind,
+) -> Result<u64> {
     use crate::{
-        ledger::DepositBody,
-        memo::{MEMO_BYTES, Memo},
+        ledger::{DepositBody, DepositKind, DepositMemo},
+        memo::{Memo, NoteSize},
         plan::SUBSIDY,
     };
     let coin = Coin {
@@ -138,11 +133,134 @@ pub(crate) fn check_funding(terms: Terms, sats: u64) -> Result<()> {
     let note = Envelope::Deposit(DepositBody {
         sats,
         hidden: [0; 32],
-        memo: Memo(Box::new([0; MEMO_BYTES])),
+        memo: match kind {
+            DepositKind::Encrypted => {
+                DepositMemo::Encrypted(Memo(vec![0; NoteSize::Payment.bytes()].into_boxed_slice()))
+            }
+            DepositKind::Derived => DepositMemo::Derived([0; 32]),
+        },
     });
-    deposit(terms, &coin, &note, [0; 32], [0; 32])
+    let outputs = deposit(terms, &coin, &note, [0; 32], [0; 32])
         .context("deposit and publication fees exceed available funding")?;
-    Ok(())
+    Ok(fee(&outputs))
+}
+
+/// Quoted fees for ordinary publication, with the same worst-case witness
+/// allowance as the signer. Service payments are a separate transfer.
+#[derive(serde::Serialize)]
+pub struct FeeQuote {
+    pub rate_sats_per_vbyte: u64,
+    pub transcript_bytes: usize,
+    pub deposit_miner_sats: u64,
+    pub publication_miner_sats: u64,
+    pub joint_miner_sats: u64,
+    pub refund_and_collection_miner_sats: u64,
+    pub total_miner_sats: u64,
+    /// Gross service outputs, before the publisher collects them.
+    pub publisher_sats: u64,
+    /// The publisher pays its own collection fees from the service outputs.
+    pub publisher_net_sats: u64,
+    /// All miner fees plus net publisher income. Principal is excluded.
+    pub participant_cost_sats: u64,
+}
+
+/// Read only the public dimensions. The wallet files and keys stay closed.
+/// This cannot establish that the actual proofs will fit the chosen capacity.
+pub fn quote(directory: impl AsRef<std::path::Path>) -> Result<FeeQuote> {
+    let plan = crate::Plan::read(directory)?;
+    estimate(&plan)
+}
+
+fn estimate(plan: &crate::Plan) -> Result<FeeQuote> {
+    let terms = plan.terms()?;
+    let q = Quote::new(terms)?;
+    let count = terms.funders as u64;
+    let deposit_miner_sats =
+        check_funding(terms, plan.wallets[0].deposit_sats, plan.deposit)? * terms.sources() as u64;
+    let publication_miner_sats = (q.publication - terms.layout.publisher().charge()) * count;
+    let joint_miner_sats = q.share * count;
+    let sweep = fee(&[pay([0; 32], 0)]);
+    let refund_and_collection_miner_sats =
+        sweep * (terms.refunds + terms.exits + terms.service_outputs()) as u64;
+    let total_miner_sats = deposit_miner_sats
+        + publication_miner_sats
+        + joint_miner_sats
+        + refund_and_collection_miner_sats;
+    let publisher_sats = terms.layout.publisher().charge() * count;
+    let publisher_net_sats = publisher_sats
+        .checked_sub(sweep * terms.service_outputs() as u64)
+        .context("publisher cannot collect")?;
+    Ok(FeeQuote {
+        rate_sats_per_vbyte: RATE,
+        transcript_bytes: terms.capacity(),
+        deposit_miner_sats,
+        publication_miner_sats,
+        joint_miner_sats,
+        refund_and_collection_miner_sats,
+        total_miner_sats,
+        publisher_sats,
+        publisher_net_sats,
+        participant_cost_sats: total_miner_sats + publisher_net_sats,
+    })
+}
+
+#[derive(serde::Serialize)]
+pub struct Alternative {
+    pub selected: bool,
+    pub deposit: crate::ledger::DepositKind,
+    pub carrier: crate::witness::Carrier,
+    pub padding: crate::witness::Padding,
+    pub publisher: crate::witness::Publisher,
+    #[serde(flatten)]
+    pub result: Price,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Price {
+    Available(FeeQuote),
+    Unavailable(String),
+}
+
+/// Compare the exact same public plan and requested capacity. Preserve all
+/// proof and delivery choices, identify the configured policy and show
+/// unsupported alternatives explicitly. Never silently switch policy.
+pub fn alternatives(directory: impl AsRef<std::path::Path>) -> Result<Vec<Alternative>> {
+    use crate::{
+        ledger::DepositKind,
+        witness::{Carrier, Padding, Publisher},
+    };
+    let input = crate::Plan::read(directory)?;
+    let mut rows = Vec::new();
+    for deposit in [DepositKind::Derived, DepositKind::Encrypted] {
+        for carrier in [Carrier::P2wsh, Carrier::Taproot] {
+            for padding in [Padding::Bucket, Padding::Tight] {
+                for publisher in [Publisher::Direct, Publisher::Service] {
+                    let selected = (input.deposit, input.carrier, input.padding, input.publisher)
+                        == (deposit, carrier, padding, publisher);
+                    let mut plan = input.clone();
+                    plan.deposit = deposit;
+                    plan.carrier = carrier;
+                    plan.padding = padding;
+                    plan.publisher = publisher;
+                    let result = match plan.prepare().and_then(|plan| estimate(&plan)) {
+                        Ok(quote) => Price::Available(quote),
+                        Err(e) if !selected => Price::Unavailable(e.to_string()),
+                        Err(e) => return Err(e),
+                    };
+                    rows.push(Alternative {
+                        selected,
+                        deposit,
+                        carrier,
+                        padding,
+                        publisher,
+                        result,
+                    });
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 pub(crate) fn check_collection(sats: u64) -> Result<()> {
@@ -161,20 +279,44 @@ pub(crate) fn deposit(
     to: Destination,
     change: Destination,
 ) -> Result<Vec<TxOut>> {
+    let (output, payload) = invoice(terms, note, to)?;
+    funded(coin.sats(), vec![output], change, Some(payload))
+}
+
+/// The identical backed note can be paid by its owner or by an external
+/// sponsor. A sponsor gets only these two public outputs.
+pub(crate) fn invoice(terms: Terms, note: &Envelope, to: Destination) -> Result<(TxOut, Vec<u8>)> {
     let Envelope::Deposit(body) = note else {
         bail!("expected a deposit")
     };
     let source = Quote::new(terms)?.source(body.sats)?;
     let payload = [TAG.as_slice(), &note.encode()?].concat();
-    funded(coin.sats(), vec![pay(to, source)], change, Some(payload))
+    Ok((pay(to, source), payload))
 }
 
 fn target(tx: &Transaction, n: usize) -> Result<Destination> {
     destination(tx.output.get(n).context("missing payment")?)
 }
 
+/// A sponsor can fund the note without becoming its owner. The on-chain
+/// output must cover the actual principal and every agreed fee exactly.
+pub(crate) fn backing(terms: Terms, tx: &Transaction) -> Result<(Coin, Envelope)> {
+    let raw = read_data(tx)?.strip_prefix(TAG).context("deposit tag")?;
+    let note = Envelope::decode(raw)?;
+    let Envelope::Deposit(ref body) = note else {
+        bail!("missing deposit")
+    };
+    let coin = Coin::at(tx, 0)?;
+    destination(&coin.output)?;
+    ensure!(
+        coin.sats() == Quote::new(terms)?.source(body.sats)? && note.encode()? == raw,
+        "wrong deposit backing"
+    );
+    Ok((coin, note))
+}
+
 pub(crate) fn read_deposit(terms: Terms, coin: &Coin, tx: &Transaction) -> Result<Envelope> {
-    let note = Envelope::decode(read_data(tx)?.strip_prefix(TAG).context("deposit tag")?)?;
+    let (_, note) = backing(terms, tx)?;
     let outputs = deposit(terms, coin, &note, target(tx, 0)?, target(tx, 1)?)?;
     verify_payment(coin, tx, &outputs)?;
     Ok(note)
@@ -184,119 +326,33 @@ pub(crate) fn read_sweep(coin: &Coin, tx: &Transaction) -> Result<u64> {
     verify_payment(coin, tx, &sweep(coin, target(tx, 0)?)?)
 }
 
-/// Every carrier identifies its position and the digest of the entire padded transcript.
-pub(crate) struct Partitions {
-    pub terms: Terms,
-    bytes: Vec<u8>,
-    digest: [u8; 32],
-}
-
-impl Partitions {
-    pub fn new(terms: Terms, bytes: Vec<u8>) -> Result<Self> {
-        ensure!(bytes.len() == terms.capacity(), "wrong transcript length");
-        let digest = hash_domain(b"transcript", &[&bytes]);
-        Ok(Self {
-            terms,
-            bytes,
-            digest,
-        })
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn part(&self, index: usize) -> Vec<u8> {
-        let start = index * FRAGMENT_BYTES;
-        [
-            TAG.as_slice(),
-            &[1, index as u8],
-            &self.digest,
-            &self.bytes[start..start + FRAGMENT_BYTES],
-        ]
-        .concat()
-    }
-
-    fn read(terms: Terms, txs: &[Transaction]) -> Result<Self> {
-        ensure!(txs.len() == terms.fragments(), "incomplete publication");
-        let mut bytes = Vec::with_capacity(terms.capacity());
-        for tx in txs {
-            let payload = read_data(tx)?;
-            ensure!(
-                payload.len() == HEADER + FRAGMENT_BYTES,
-                "wrong fragment length"
-            );
-            bytes.extend_from_slice(&payload[HEADER..]);
-        }
-        // Replay compares each complete output against the reconstructed header and bytes.
-        Self::new(terms, bytes)
-    }
-}
-
+/// A signed funding row keeps the reserve and publisher separate.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Row {
     pub source: Coin,
     pub reserve: Destination,
-    pub transit: Vec<Destination>,
-    pub service: Destination,
+    pub service: Option<Destination>,
 }
 
 impl Row {
-    /// Use the same output plan for authorization and verification. Only the
-    /// first spend creates a reserve, shifting its transit output to index one.
-    fn outputs(
-        &self,
-        quote: &Quote,
-        parts: &Partitions,
-        index: usize,
-        n: usize,
-    ) -> Result<Vec<TxOut>> {
-        let mut outputs = Vec::new();
-        if n == 0 {
-            outputs.push(pay(self.reserve, quote.reserve(&self.source)?));
-        }
-        if n + 1 == parts.terms.parts {
-            outputs.push(pay(self.service, SERVICE));
-        } else {
-            outputs.push(pay(self.transit[n], quote.transit[n]));
-        }
-        outputs.push(data(parts.part(index * parts.terms.parts + n))?);
-        Ok(outputs)
+    fn outputs(&self, quote: &Quote, parts: &WitnessPlan, index: usize) -> Result<Vec<TxOut>> {
+        parts.parent_outputs(
+            index,
+            &self.source,
+            pay(self.reserve, quote.reserve(&self.source)?),
+            self.service,
+        )
     }
 
-    pub fn sign(
-        &self,
-        parts: &Partitions,
-        index: usize,
-        owner: Key,
-        transit: Vec<Key>,
-    ) -> Result<Vec<Transaction>> {
-        let terms = parts.terms;
-        let quote = Quote::new(terms)?;
+    pub fn sign(&self, parts: &WitnessPlan, index: usize, owner: Key) -> Result<Transaction> {
         ensure!(
-            index < terms.funders && self.transit.len() + 1 == terms.parts,
-            "wrong publication row"
+            owner.address() == destination(&self.source.output)?,
+            "wrong funding key"
         );
-        ensure!(
-            transit
-                .iter()
-                .map(Key::address)
-                .eq(self.transit.iter().copied()),
-            "wrong transit keys"
-        );
-        let mut coin = self.source.clone();
-        let mut txs = Vec::with_capacity(terms.parts);
-        for (n, key) in std::iter::once(owner).chain(transit).enumerate() {
-            eprintln!(
-                "signing fragment {} of {}",
-                index * terms.parts + n + 1,
-                terms.fragments()
-            );
-            let tx = key.sign(&coin, self.outputs(&quote, parts, index, n)?)?;
-            coin = Coin::at(&tx, usize::from(n == 0))?;
-            txs.push(tx);
-        }
-        Ok(txs)
+        owner.sign(
+            &self.source,
+            self.outputs(&Quote::new(parts.terms)?, parts, index)?,
+        )
     }
 }
 
@@ -312,13 +368,12 @@ fn check_rows(terms: Terms, rows: &[Row], quote: &Quote) -> Result<()> {
     for row in rows {
         quote.reserve(&row.source)?;
         ensure!(
-            row.transit.len() == quote.transit.len(),
-            "incorrect publication chain length"
+            row.service.is_some() == terms.layout.publisher().paid(),
+            "publisher policy changed"
         );
         for dest in [destination(&row.source.output)?, row.reserve]
             .into_iter()
-            .chain(row.transit.iter().copied())
-            .chain([row.service])
+            .chain(row.service)
         {
             ensure!(destinations.insert(dest), "reused funding destination");
         }
@@ -347,11 +402,11 @@ pub(crate) fn bind(terms: Terms, ledger: &mut Ledger, rows: &[Row]) -> Result<()
         RATE,
         principal,
         total / terms.exits as u64,
-        SERVICE,
+        terms.layout.publisher().charge(),
         quote.source(principal)?,
         principal + quote.share,
-        terms.parts as u64,
-        FRAGMENT_BYTES as u64,
+        terms.reveals_per_funder() as u64,
+        (terms.layout.pieces().min(terms.layout.group()) * terms.layout.width()) as u64,
     ] {
         plan.extend(value.to_le_bytes());
     }
@@ -359,10 +414,9 @@ pub(crate) fn bind(terms: Terms, ledger: &mut Ledger, rows: &[Row]) -> Result<()
         plan.extend(serialize(&row.source.point));
         plan.extend(serialize(&row.source.output));
         plan.extend(row.reserve);
-        for dest in &row.transit {
-            plan.extend(dest);
+        if let Some(service) = row.service {
+            plan.extend(service);
         }
-        plan.extend(row.service);
     }
     ledger.bind_payments(&plan);
     Ok(())
@@ -371,7 +425,7 @@ pub(crate) fn bind(terms: Terms, ledger: &mut Ledger, rows: &[Row]) -> Result<()
 /// Each signer commits to all payments and the reserve roster in publication
 /// order. The joint transaction reader checks the actual inputs against that roster.
 pub(crate) fn distribution(
-    parts: &Partitions,
+    parts: &WitnessPlan,
     coins: &[Coin],
     payees: &[Payout],
 ) -> Result<Vec<TxOut>> {
@@ -409,14 +463,14 @@ pub(crate) fn distribution(
         ensure!(payout.sats > 0, "empty payout");
     }
     ensure!(principal == 0, "incomplete distribution");
-    let digest = hash_domain(b"distribution", &[&parts.digest, &roster]);
+    let digest = hash_domain(b"distribution", &[&parts.digest(), &roster]);
     withdrawals(payees, &digest)
 }
 
 /// All verified publication chains, before the joint spend.
 pub(crate) struct Publication {
     pub rows: Vec<Row>,
-    pub parts: Partitions,
+    pub parts: WitnessPlan,
     pub coins: Vec<Coin>,
     pub publisher: Vec<Coin>,
 }
@@ -430,13 +484,26 @@ pub(crate) fn read_publication(
         sources.len() == terms.funders,
         "expected all active deposits"
     );
-    let parts = Partitions::read(terms, txs)?;
+    let parts = WitnessPlan::read(terms, txs)?;
+    check_parents(sources, &txs[..terms.funders], parts)
+}
+
+pub(crate) fn check_parents(
+    sources: &[Coin],
+    parents: &[Transaction],
+    parts: WitnessPlan,
+) -> Result<Publication> {
+    let terms = parts.terms;
+    ensure!(
+        sources.len() == terms.funders && parents.len() == terms.funders,
+        "missing carrier parents"
+    );
     let quote = Quote::new(terms)?;
     let mut rows = Vec::with_capacity(terms.funders);
     let mut coins = Vec::with_capacity(terms.funders);
-    let mut publisher = Vec::with_capacity(terms.funders);
-    for (index, group) in txs.chunks_exact(terms.parts).enumerate() {
-        let point = group[0]
+    let mut publisher = Vec::with_capacity(terms.service_outputs());
+    for (index, parent) in parents.iter().enumerate() {
+        let point = parent
             .input
             .first()
             .context("empty publication")?
@@ -447,21 +514,19 @@ pub(crate) fn read_publication(
             .context("unrecognized deposit")?;
         let row = Row {
             source: source.clone(),
-            reserve: target(&group[0], 0)?,
-            transit: group[..terms.parts - 1]
-                .iter()
-                .enumerate()
-                .map(|(i, tx)| target(tx, usize::from(i == 0)))
-                .collect::<Result<_>>()?,
-            service: target(&group[terms.parts - 1], usize::from(terms.parts == 1))?,
+            reserve: target(parent, 0)?,
+            service: terms
+                .layout
+                .publisher()
+                .paid()
+                .then(|| target(parent, 1))
+                .transpose()?,
         };
-        let mut coin = source.clone();
-        for (n, tx) in group.iter().enumerate() {
-            verify_payment(&coin, tx, &row.outputs(&quote, &parts, index, n)?)?;
-            coin = Coin::at(tx, usize::from(n == 0))?;
+        verify_payment(source, parent, &row.outputs(&quote, &parts, index)?)?;
+        coins.push(Coin::at(parent, 0)?);
+        if row.service.is_some() {
+            publisher.push(Coin::at(parent, 1)?);
         }
-        coins.push(Coin::at(&group[0], 0)?);
-        publisher.push(coin);
         rows.push(row);
     }
     check_rows(terms, &rows, &quote)?;

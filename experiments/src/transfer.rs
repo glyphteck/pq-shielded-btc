@@ -1,4 +1,6 @@
 //! The development mint, note encryption, proof and wallet scans use family A as published.
+pub mod classical;
+
 use crate::{
     funding::{self, Coin},
     publication::{ATTEMPTS, Publisher},
@@ -34,6 +36,14 @@ pub const BURN: u32 = FIRST_ATTEMPT + 1 + K_WALLET;
 pub const PAYOUT: u32 = BURN + SETTLEMENT_DEPTH + 1;
 
 pub fn profile(vault: &ScriptBuf) -> Result<Deployment> {
+    development(vault, ACTIVATION, CarrierMode::OpReturn)
+}
+
+fn development(
+    vault: &ScriptBuf,
+    activation_height: u32,
+    carrier: CarrierMode,
+) -> Result<Deployment> {
     ensure!(vault.is_p2tr(), "expected a regtest taproot vault");
     // Pinned by the upstream Halo 2 verifying key vector in docs/TEST_VECTORS-A.md.
     let vk = "48f00aedb62e2590488f2a47c8153e7707826e2542d08d770b9af33c5bc8df2f";
@@ -44,7 +54,7 @@ pub fn profile(vault: &ScriptBuf) -> Result<Deployment> {
         family: sba_core::FAMILY.into(),
         name: NAME.into(),
         network: Network::Regtest,
-        activation_height: ACTIVATION,
+        activation_height,
         const_salt: Deployment::derive_const_salt(NAME),
         transfer_k: sba_circuit::K,
         transfer_vk_id,
@@ -55,7 +65,7 @@ pub fn profile(vault: &ScriptBuf) -> Result<Deployment> {
             vault_script_hex: vault.to_hex_string(),
             operator_address: None,
         }),
-        carrier: CarrierMode::OpReturn,
+        carrier,
     })
 }
 

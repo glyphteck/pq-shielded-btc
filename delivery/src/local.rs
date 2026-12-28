@@ -75,10 +75,19 @@ impl Session {
     }
 
     pub fn ask<T: Serialize, R: DeserializeOwned>(&mut self, request: &T) -> Result<R> {
+        self.send(request)?;
+        self.receive()
+    }
+
+    /// Queue one request per worker before collecting a group's responses.
+    pub fn send<T: Serialize>(&mut self, request: &T) -> Result<()> {
         write(
             self.0.stdin.as_mut().context("wallet input")?,
             &encode(request)?,
-        )?;
+        )
+    }
+
+    pub fn receive<R: DeserializeOwned>(&mut self) -> Result<R> {
         let bytes = read(self.0.stdout.as_mut().context("wallet output")?)?
             .context("wallet closed before sign-off")?;
         decode(&bytes)

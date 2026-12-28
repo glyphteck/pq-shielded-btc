@@ -2,54 +2,69 @@
 
 **if i pay you today, should i be able to follow your money tomorrow?**
 
-bitcoin lets us transact without asking permission. a public record that lasts forever can also reveal who we work for, who we support and where we spend.
+bitcoin lets two people transact without asking permission. the public record can also reveal who they work for, who they support and where they spend. that record may outlast the cryptography protecting their keys.
 
-we want a bitcoin payment to be easy for anyone to verify, private to the people involved and safe to spend years later. the recipient should be able to leave, come back and spend their money without asking the sender for help.
+we want people to be able to verify bitcoin for themselves, keep their payment history private and spend their savings years later. this project explores how far we can get with today's bitcoin rules and what a change to those rules could buy.
 
-## ordinary bitcoin
-
-this repository includes a [full source fork of bitcoin core 32.1](BITCOIN.md) and a [bitcoin wallet sdk](l1/README.md) for rust and javascript. the node keeps bitcoin’s consensus and relay rules. it can run on its own. the wallet can discover payments through your node, sign locally, track confirmations and recover after a chain reorganization.
-
-[build the node](BITCOIN.md#build-the-node) · [try the wallet offline](l1/WALLET.md) · [check them together](BITCOIN.md#check-interoperability)
-
-the [shielded payment experiment](#what-can-stay-private) adds encrypted notes and proofs on top of ordinary bitcoin. a separate [research build](research/README.md) explores what changes when nodes enforce the proofs. **both experiments use disconnected regtest. use disposable keys and test coins.**
+[replay a payment](#replay-the-public-round) · [compare costs and exits](COMPARISON.md) · [explore the research](RESEARCH.md)
 
 ## what can stay private?
 
-your wallet finds [encrypted notes](delivery/src/lib.rs) by scanning public data with your key. you can spend part of a payment, keep the change or combine it with another payment.
+a payment creates [encrypted notes](delivery/src/lib.rs). the recipient finds them locally, can combine two of them and can pay someone else before the round closes. a transfer has two encrypted outputs. they can represent a payment and change or payments to two different people.
 
-[proofs](src/clearing.rs) let anyone check that spending was authorized and the amounts balance. a unique marker lets wallets spot a second spend of the same note. neither check requires publishing the recipient or amount of an internal transfer.
+a public [proof](src/clearing.rs) lets other wallets check authorization, conservation of value and one-time use without a list of senders, recipients and amounts for the internal payments. wallets combine many transfers and withdrawals into a few proofs. in a full round the [bitcoin transactions](src/witness.rs) carry the entire encrypted history, including those proofs. holders can give a scanner [read access](BOUNDARIES.md#incoming-history) without permission to spend.
 
-deposits, withdrawals, fees and timing remain public. sometimes those clues alone give a payment away. [what each observer sees](BOUNDARIES.md#what-an-observer-sees)
+**the edges are public.** bitcoin shows deposits, payouts, fees and timing. even equal amounts can stand out if one withdrawal spends a different number of notes. a wallet can [require matching events](BOUNDARIES.md#matching-public-events) before it signs. one person can own several of those events. the local demonstration runs all wallets on one machine whose operator can see the inputs.
 
 ## when is the money yours?
 
-**without a soft fork**, wallets verify the proofs. you can spend a note again within a round. settlement still needs every funder’s signature on one bitcoin transaction. any funder can hold it up. once that transaction confirms, you control your own bitcoin output. [settlement and fees](RECEIPT.md)
+**on ordinary bitcoin**, wallets check the proofs. each funder must sign the same transaction paying out the round. until then a recipient holds a conditional claim. [each wallet](REPRODUCING.md#private-orders) can cap the amount and time it will risk and require matching payouts beyond its own. with the [complete signed package](BOUNDARIES.md#bitcoin-ownership), a holder can relay the transactions independently if the funding still stands. after confirmation each recipient controls one or more separate bitcoin outputs.
 
-**in the optional research build**, a modified bitcoin core checks a proof every time someone spends from a shared pool. you can return after being offline, recover your note from a backup and the chain, and withdraw without contacting the sender. you need current pool data, a prover and fees. [the proposed rule](research/PROTOCOL.md)
+a [prefunded channel](src/channel.rs) lets a recipient collect a signed claim on their own before a deadline. a [pre-signed split](src/channel/fanout.rs) lets several recipients keep their own paths to a payout. both use conventional signatures while funds are locked. [compare what each holder must keep](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin).
+
+**in the optional research build**, a modified bitcoin core verifies a proof when someone spends from a shared pool. a holder with their backup, public history, current pool state, a prover and fees can withdraw without asking the sender. [the proposed rule](research/PROTOCOL.md) runs on disconnected regtest.
 
 ## why post-quantum?
 
-someone can save encrypted payments today and try to read them years from now. the keys protecting savings may need to last even longer.
-
-both experiments use ML-KEM for note encryption keys. the no-fork experiment combines one-time hash-based spending conditions with ECDSA. the research build uses SHRINCS signatures for personal coins. **neither build establishes anonymity or end-to-end post-quantum security.** [assumptions](BOUNDARIES.md#cryptographic-scope) · [research](RESEARCH.md)
+someone can save encrypted payments now and try to read them years from now. the stock round and research pool use ML-KEM-768 for note delivery. the stock round combines one-time hash-based spending conditions with ordinary ECDSA checks. the research build uses SHRINCS for personal coins. **neither demonstrates end-to-end post-quantum security or anonymity.** [assumptions](BOUNDARIES.md#cryptographic-scope) · [prior work](RESEARCH.md)
 
 ## replay the public round
 
-install [rust and cargo](https://rustup.rs/) and a C compiler. put the [included daemon](BITCOIN.md#build-the-node) or [upstream bitcoin core](https://bitcoincore.org/en/download/) on your path as `bitcoind`. then run
+to see what someone can learn from public blocks, start with the [independent reader](examples/budget.py). it uses python 3.12 or later and bitcoin core’s bundled parser. it checks the recorded block links and witness commitments, counts payments and matches withdrawals to bitcoin outputs. it skips signature and proof verification.
+
+```sh
+python3 -B examples/budget.py --round fixtures/regtest.json
+```
+
+to verify the recording, use disposable test data only. install [rust and cargo](https://rustup.rs/) and a C compiler. put the [included daemon](BITCOIN.md#build-the-node) or [upstream bitcoin core](https://bitcoincore.org/en/download/) on your path as `bitcoind`.
 
 ```sh
 cargo run --release --locked -- replay fixtures/regtest.json
 ```
 
-a temporary node imports the blocks. the reader checks the proofs and payouts without wallet keys. compare the result with the [published receipt](RECEIPT.md).
+a temporary disconnected node imports the blocks. the reader verifies the existing proofs, bitcoin fees and payouts without wallet keys or new proof generation. check the [recorded totals](RECEIPT.md).
 
-[try one shielded transfer](REPRODUCING.md#verify-a-single-transfer) · [create your own round](REPRODUCING.md#create-a-round) · [use the rust reader](REPRODUCING.md#use-the-reader-in-another-wallet) · [run the research build](research/README.md) · [compare the bitcoin rules](CONSENSUS.md)
+to see what fewer bytes buy, compare recorded publication strategies and ask for the cost of a full round before generating any proofs.
 
-the [standalone reader](reader/README.md) also checks the receipt against the wallet sdk’s block parser. it needs no private keys and generates no new proofs.
+```sh
+cargo run --release --locked --example compare
+cargo run --release --locked -- alternatives tests/rounds/eight
+```
+
+the [comparison](COMPARISON.md) keeps publication separate from real funding and withdrawal. it also shows how much information a wallet would have to recover elsewhere if only a commitment were published.
+
+for a smaller first step, [check a public signet transaction offline](INDEX.md#read-a-public-signet-transaction) or [estimate fees](REPRODUCING.md#check-fees-before-proving).
+
+[write a payment plan](REPRODUCING.md#write-a-payment-plan) · [verify one payment receipt](INDEX.md#verify-a-shielded-round-without-proving) · [use the rust reader](reader/README.md) · [try the research build](research/README.md) · [compare the rules](CONSENSUS.md)
+
+## ordinary bitcoin
+
+the repository also contains a [full source fork of bitcoin core 32.1](BITCOIN.md) and a [bitcoin wallet sdk](l1/README.md) for rust and javascript. the normal node keeps bitcoin's consensus and relay rules. the wallet can discover payments through your node, sign locally, track confirmations and recover after a chain reorganization. the experimental shielded rules stay separate.
+
+[build the node](BITCOIN.md#build-the-node) · [try the wallet offline](l1/WALLET.md) · [check them together](BITCOIN.md#check-interoperability)
 
 ## build with us
 
-try a different payment history, check the receipt with your own bitcoin reader or help reduce the cost of independent recovery. [contributions](CONTRIBUTING.md) are welcome. please [report security concerns privately](SECURITY.md).
+try a different payment history, check the receipt with your own bitcoin reader or help [reduce fees and improve recovery](DESIGN.md). [contributions](CONTRIBUTING.md) are welcome. please [report security concerns privately](SECURITY.md).
 
 [Apache License 2.0](LICENSE) · [bitcoin core license](bitcoin/COPYING) · [notices](NOTICE) · [credits](CONTRIBUTING.md#credits)

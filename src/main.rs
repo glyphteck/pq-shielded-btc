@@ -1,4 +1,7 @@
-use pq_shielded_btc::{StockRound, create};
+mod index_cli;
+use anyhow::Context;
+use pq_shielded_btc::{StockRound, create, quote, signet};
+use std::path::Path;
 
 fn replay(round: &StockRound) -> anyhow::Result<()> {
     let receipt = round.replay()?;
@@ -11,7 +14,7 @@ fn replay(round: &StockRound) -> anyhow::Result<()> {
     );
     let settlement = &receipt.settlement;
     println!(
-        "{} private transfers | {} withdrawals at {} | {} vB | {} miner sats | {} publisher sats",
+        "{} private spends | {} withdrawals at {} | {} vB | {} miner sats | {} publisher sats",
         settlement.transfers,
         settlement.payouts.len(),
         settlement.height,
@@ -22,6 +25,11 @@ fn replay(round: &StockRound) -> anyhow::Result<()> {
     println!(
         "{} proof bytes | {} published transcript bytes",
         settlement.proof_bytes, settlement.transcript_bytes
+    );
+    let groups = &settlement.groups;
+    println!(
+        "matching public events | deposits {:?} | transfers per window {:?} | withdrawals {:?}",
+        groups.deposits, groups.transfers, groups.withdrawals
     );
     println!(
         "publisher collected {} sats net",
@@ -46,16 +54,171 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let arg = |word: &std::ffi::OsString| {
+        word.to_str()
+            .map(str::to_string)
+            .context("invalid argument")
+    };
     match args.as_slice() {
+        [net, cmd, plan, file] if net == "signet" && cmd == "invoices" => {
+            signet::invoices(Path::new(plan), Path::new(file))
+        }
+        [net, cmd, plan, file, history, out, limit] if net == "signet" && cmd == "settle" => {
+            signet::settle(
+                Path::new(plan),
+                Path::new(file),
+                Path::new(history),
+                Path::new(out),
+                arg(limit)?.parse()?,
+            )
+        }
+        [net, cmd, file, slot, out] if net == "signet" && cmd == "recover" => {
+            signet::recover(Path::new(file), arg(slot)?.parse()?, Path::new(out))
+        }
+        [net, cmd, file, slot, history, number] if net == "signet" && cmd == "probe" => {
+            let result = signet::probe(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                arg(number)?.parse()?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
+        [net, cmd, file, slot, number, agreement] if net == "signet" && cmd == "select" => {
+            signet::select(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                arg(number)?.parse()?,
+                &arg(agreement)?,
+            )
+        }
+        [net, cmd, file, slot] if net == "signet" && cmd == "prepared" => {
+            let approval = signet::prepared(Path::new(file), arg(slot)?.parse()?)?;
+            println!("{}", serde_json::to_string_pretty(&approval)?);
+            Ok(())
+        }
+        [net, cmd, file, slot, history, agreement] if net == "signet" && cmd == "authorize" => {
+            signet::authorize(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                &arg(agreement)?,
+            )
+        }
+        [net, cmd, file, slot, out] if net == "signet" && cmd == "contribution" => {
+            signet::contribution(Path::new(file), arg(slot)?.parse()?, Path::new(out))
+        }
+        [net, cmd, file, slot, history, out] if net == "signet" && cmd == "observe" => {
+            signet::observe(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                Path::new(out),
+            )
+        }
+        [net, cmd, file, slot, history, out, peers @ ..]
+            if net == "signet" && cmd == "assemble" =>
+        {
+            let others = peers.iter().map(Path::new).collect::<Vec<_>>();
+            signet::assemble(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                Path::new(out),
+                &others,
+            )
+        }
+        [net, cmd, package, history] if net == "signet" && cmd == "status" => {
+            let status = signet::status(Path::new(package), Path::new(history))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            Ok(())
+        }
+        [net, cmd, package, history, out] if net == "signet" && cmd == "resume" => {
+            signet::resume(Path::new(package), Path::new(history), Path::new(out))
+        }
+        [net, cmd, file, slot, history, to, out, limit] if net == "signet" && cmd == "reclaim" => {
+            signet::reclaim(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                &arg(to)?,
+                Path::new(out),
+                arg(limit)?.parse()?,
+            )
+        }
+        [net, cmd, file, slot, history, count] if net == "signet" && cmd == "pending" => {
+            let review = signet::pending(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                arg(count)?.parse()?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&review)?);
+            Ok(())
+        }
+        [net, cmd, file, slot, history, id] if net == "signet" && cmd == "payouts" => {
+            let coins = signet::payouts(
+                Path::new(file),
+                arg(slot)?.parse()?,
+                Path::new(history),
+                arg(id)?.parse()?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&coins)?);
+            Ok(())
+        }
+        [net, cmd, file, slot, history, id, vout, to, out, depth]
+            if net == "signet" && cmd == "sweep" =>
+        {
+            let collector = signet::Collector::Payee {
+                wallet: arg(slot)?.parse()?,
+                vout: arg(vout)?.parse()?,
+            };
+            signet::sweep(
+                Path::new(file),
+                collector,
+                Path::new(history),
+                arg(id)?.parse()?,
+                &arg(to)?,
+                Path::new(out),
+                arg(depth)?.parse()?,
+            )
+        }
+        [net, cmd, file, slot, history, id, to, out, depth] if net == "signet" && cmd == "fees" => {
+            let collector = signet::Collector::Publisher(arg(slot)?.parse()?);
+            signet::sweep(
+                Path::new(file),
+                collector,
+                Path::new(history),
+                arg(id)?.parse()?,
+                &arg(to)?,
+                Path::new(out),
+                arg(depth)?.parse()?,
+            )
+        }
+        [cmd, rest @ ..] if cmd == "index" => index_cli::run(rest),
+        [cmd, dir] if cmd == "quote" => {
+            println!("{}", serde_json::to_string_pretty(&quote(dir)?)?);
+            Ok(())
+        }
+        [cmd, dir] if cmd == "alternatives" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&pq_shielded_btc::alternatives(dir)?)?
+            );
+            Ok(())
+        }
         [cmd, file] if cmd == "replay" => replay(&StockRound::read(file)?),
-        [cmd, dir, file] if cmd == "create" => glyphteck_regtest::round::create(
+        [cmd, dir, file, limit] if cmd == "create" => glyphteck_regtest::round::create(
             "clearing",
             std::path::Path::new(file),
-            |store| create(store, dir),
+            |store| create(store, dir, arg(limit)?.parse()?),
             replay,
         ),
         _ => {
-            anyhow::bail!("expected replay <blocks.json> or create <plan-directory> <blocks.json>")
+            anyhow::bail!(
+                "expected signet, index, quote <plan-directory>, alternatives <plan-directory>, replay <blocks.json> or create <plan-directory> <blocks.json> <max-new-drafts>"
+            )
         }
     }
 }

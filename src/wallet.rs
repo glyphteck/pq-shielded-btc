@@ -1,20 +1,31 @@
 //! shielded wallet and local note proofs. bitcoin keys are held separately.
 use crate::{
     agg::{LocalSpendProof, prove_local_spend},
-    ledger::{DepositBody, Envelope, Ledger, Payout, SealedNote, SpendBody},
+    ledger::{
+        DepositBody, DepositKind, DepositMemo, Envelope, Ledger, Origin, Payout, RecordedNote,
+        SealedNote, SpendBody,
+    },
     memo::{
-        ColdDecapKey, ColdEncapKey, DecryptedData, cold_decap_key_from_seed, open_note, seal_note,
+        ColdDecapKey, ColdEncapKey, DecryptedData, NoteSize, ReceivedNote,
+        cold_decap_key_from_seed, open_note,
     },
     sha256_hash::{
         ASSET, Digest, InputNote, OutputNote, TREE_DEPTH, commitment, commitment_from_hidden,
         hidden_owner, merkle_step, nullifier, owner,
     },
     single::{PROVER_ENTROPY_BYTES, SingleVerifier, prove_single_multi},
+    visibility::Inputs,
 };
 use anyhow::{Context, Result, ensure};
+use glyphteck_delivery::NoteBudget;
 use hkdf::Hkdf;
 use rand::{TryRng, rngs::SysRng};
 use zeroize::Zeroizing;
+
+mod tracking;
+mod withdrawals;
+pub use tracking::TrackedBalance;
+pub use withdrawals::Withdrawals;
 
 fn fill_random(dst: &mut [u8]) {
     SysRng.try_fill_bytes(dst).expect("OS randomness");
@@ -24,6 +35,7 @@ fn fill_random(dst: &mut [u8]) {
 pub struct Delivery<'a> {
     pub(crate) owner: Digest,
     pub(crate) ek: ColdEncapKey,
+    pub(crate) size: NoteSize,
     pub(crate) attachment: Option<(&'a str, &'a [u8])>,
 }
 
@@ -39,27 +51,36 @@ impl Inbox {
         })
     }
 
-    // Prefer one note leaving change. A single proof can combine a second
-    // input when no individual note covers the payment.
-    fn select(mut self, amount: u64, max_inputs: usize) -> Result<Vec<InputNote>> {
+    // Follow the agreed payment and withdrawal groups. When both input
+    // counts fit, prefer a pair above two live notes and one note otherwise.
+    pub(crate) fn select(mut self, budget: NoteBudget, allowed: Inputs) -> Result<Vec<InputNote>> {
         self.notes.sort_by_key(|n| n.value);
-        if let Some(i) = self.notes.iter().position(|n| n.value > amount) {
-            return Ok(vec![self.notes.remove(i)]);
+        let single = self
+            .notes
+            .iter()
+            .position(|n| allowed != Inputs::Two && budget.change(n.value).is_ok());
+        if allowed != Inputs::One && (self.notes.len() > 2 || single.is_none()) {
+            let mut left = 0;
+            let mut right = self.notes.len().saturating_sub(1);
+            while left < right {
+                let total = self.notes[left]
+                    .value
+                    .checked_add(self.notes[right].value)
+                    .context("input overflow")?;
+                if budget.change(total).is_ok() {
+                    let b = self.notes.remove(right);
+                    return Ok(vec![self.notes.remove(left), b]);
+                }
+                match budget {
+                    NoteBudget::Exact(target) if total > target => right -= 1,
+                    _ => left += 1,
+                }
+            }
         }
-        ensure!(
-            max_inputs == 2 && self.notes.len() >= 2,
-            "payment needs a funded note and positive change"
-        );
-        let inputs = self.notes.split_off(self.notes.len() - 2);
-        ensure!(
-            inputs[0]
-                .value
-                .checked_add(inputs[1].value)
-                .context("input overflow")?
-                > amount,
-            "payment exceeds two notes or leaves no change"
-        );
-        Ok(inputs)
+        Ok(vec![
+            self.notes
+                .remove(single.context("no suitable input notes")?),
+        ])
     }
 }
 
@@ -67,6 +88,113 @@ impl Inbox {
 /// invoice also requires its own separate one-use key backup.
 pub struct Wallet {
     seed: Zeroizing<[u8; 32]>,
+}
+
+/// Read-only incoming capability. Contains the public owner commitment and
+/// the ML-KEM decapsulation key and the local viewing secret for credits and change.
+/// Keep private. It can decrypt earlier payments and their attachments.
+pub struct IncomingView {
+    owner: Digest,
+    delivery: ColdDecapKey,
+    personal: Zeroizing<Digest>,
+}
+
+impl IncomingView {
+    /// Export only the viewing capability for protected storage. This is a
+    /// secret, never a public invoice or part of an index. Only seeded
+    /// ML-KEM keys are used by this wallet.
+    pub fn export_secret(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let seed = Zeroizing::new(self.delivery.to_seed().context("missing delivery seed")?);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(132));
+        bytes.extend(b"gsv2");
+        bytes.extend(self.owner);
+        bytes.extend_from_slice(seed.as_slice());
+        bytes.extend_from_slice(self.personal.as_slice());
+        Ok(bytes)
+    }
+
+    /// A scanner can reopen its own backup without ever seeing the spend
+    /// seed. Only pass authenticated material from the encrypted store.
+    pub fn from_backup(saved: &crate::memo::recovery::Backup) -> Result<Self> {
+        let bytes = saved.reopen()?.recover()?;
+        let raw = bytes
+            .strip_prefix(b"gsv2")
+            .context("expected incoming view")?;
+        let (owner, rest) = raw.split_first_chunk::<32>().context("short viewing key")?;
+        let (delivery, deposits) = rest
+            .split_first_chunk::<64>()
+            .context("short delivery key")?;
+        Ok(Self {
+            owner: *owner,
+            delivery: cold_decap_key_from_seed(*delivery),
+            personal: Zeroizing::new(deposits.try_into()?),
+        })
+    }
+
+    /// Scan the complete selected ledger, including change and spent notes.
+    /// A returned entry is evidence of receipt, never an unspent balance.
+    pub fn history(&self, ledger: &Ledger) -> Result<Vec<ReceivedNote>> {
+        let mut received = Vec::new();
+        for (i, n) in ledger.notes().iter().enumerate() {
+            if let Some(opening) = self.open(n) {
+                received.push(ReceivedNote {
+                    position: u64::try_from(i)?,
+                    commitment: n.commitment,
+                    opening,
+                });
+            }
+        }
+        Ok(received)
+    }
+
+    pub(crate) fn open(&self, note: &RecordedNote) -> Option<DecryptedData> {
+        let cm = &note.commitment;
+        let opening = match &note.origin {
+            Origin::Deposit(body) => self.open_credit(body),
+            Origin::Payment(memo) => open_note(&self.delivery, cm, memo),
+            Origin::PaymentChange(pair) => pair.decrypt(&self.delivery, &self.personal, cm),
+        }?;
+        self.verify_opening(cm, opening)
+    }
+
+    fn verify_opening(&self, cm: &Digest, opening: DecryptedData) -> Option<DecryptedData> {
+        (opening.value > 0
+            && commitment(opening.value, ASSET, &self.owner, &opening.blinding).ok() == Some(*cm))
+        .then_some(opening)
+    }
+
+    fn credit_blind(&self, sats: u64, salt: &Digest) -> Digest {
+        let mut bytes = [0; 32];
+        let info = [
+            b"self-deposit/v1".as_slice(),
+            &self.owner,
+            &sats.to_le_bytes(),
+        ]
+        .concat();
+        Hkdf::<sha2::Sha512>::new(Some(salt), self.personal.as_slice())
+            .expand(&info, &mut bytes)
+            .expect("32-byte HKDF output");
+        bytes
+    }
+
+    pub(crate) fn open_credit(&self, body: &DepositBody) -> Option<DecryptedData> {
+        let opening = match &body.memo {
+            DepositMemo::Encrypted(memo) => {
+                let cm = commitment_from_hidden(body.sats, ASSET, &body.hidden).ok()?;
+                self.verify_opening(&cm, open_note(&self.delivery, &cm, memo)?)?
+            }
+            DepositMemo::Derived(salt) => DecryptedData {
+                value: body.sats,
+                blinding: self.credit_blind(body.sats, salt),
+                content_type: String::new(),
+                payload: vec![],
+            },
+        };
+        (body.sats != 0
+            && opening.value == body.sats
+            && hidden_owner(&self.owner, &opening.blinding) == body.hidden)
+            .then_some(opening)
+    }
 }
 
 impl Wallet {
@@ -92,6 +220,11 @@ impl Wallet {
         Self { seed }
     }
 
+    pub(crate) fn from_backup(saved: &crate::memo::recovery::Backup) -> Result<Self> {
+        let raw = saved.reopen()?.recover()?;
+        Ok(Self::restore(Zeroizing::new(raw.as_slice().try_into()?)))
+    }
+
     pub fn sk(&self) -> Digest {
         *self.derive::<32>(b"spending-key")
     }
@@ -108,21 +241,74 @@ impl Wallet {
         self.cold_decap_key().encapsulation_key().clone()
     }
 
+    fn personal_view(&self) -> Zeroizing<Digest> {
+        self.derive(b"self-deposit-view")
+    }
+
+    pub fn incoming_view(&self) -> IncomingView {
+        IncomingView {
+            owner: self.owner(),
+            delivery: self.cold_decap_key(),
+            personal: self.personal_view(),
+        }
+    }
+
     pub fn deposit(&self, sats: u64) -> Result<DepositBody> {
-        let mut blinding = [0u8; 32];
-        fill_random(&mut blinding);
-        let own = self.owner();
-        let hidden = hidden_owner(&own, &blinding);
+        self.issue(sats, DepositKind::Encrypted)
+    }
+
+    /// Only the beneficiary can prepare a derived invoice. Anyone may pay
+    /// the exact invoice. A private transfer to someone else still requires
+    /// their ordinary delivery address and two fully encrypted outputs.
+    pub fn issue(&self, sats: u64, kind: DepositKind) -> Result<DepositBody> {
+        ensure!(sats > 0, "zero deposit");
+        let mut random = [0; 32];
+        fill_random(&mut random);
+        match kind {
+            DepositKind::Encrypted => self.encrypt_credit(sats, random),
+            DepositKind::Derived => {
+                let view = self.incoming_view();
+                let blinding = view.credit_blind(sats, &random);
+                let hidden = hidden_owner(&view.owner, &blinding);
+                Ok(DepositBody {
+                    sats,
+                    hidden,
+                    memo: DepositMemo::Derived(random),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn encrypt_credit(&self, sats: u64, blinding: Digest) -> Result<DepositBody> {
+        let hidden = hidden_owner(&self.owner(), &blinding);
         let cm = commitment_from_hidden(sats, ASSET, &hidden)?;
-        let memo = seal_note(&self.cold_encap_key(), &cm, sats, &blinding, None)?;
-        Ok(DepositBody { sats, hidden, memo })
+        let memo = NoteSize::Payment.seal(&self.cold_encap_key(), &cm, sats, &blinding, None)?;
+        Ok(DepositBody {
+            sats,
+            hidden,
+            memo: DepositMemo::Encrypted(memo),
+        })
     }
 
     pub fn delivery<'a>(&self, attachment: Option<(&'a str, &'a [u8])>) -> Delivery<'a> {
         Delivery {
             owner: self.owner(),
             ek: self.cold_encap_key(),
+            size: if attachment.is_some() {
+                NoteSize::Attachment
+            } else {
+                NoteSize::Payment
+            },
             attachment,
+        }
+    }
+
+    /// For a single payment with positive change. The external recipient
+    /// supplies only the ordinary public delivery key and owner commitment.
+    pub fn with_change(&self) -> Delivery<'static> {
+        Delivery {
+            size: NoteSize::PaymentChange,
+            ..self.delivery(None)
         }
     }
 
@@ -132,38 +318,14 @@ impl Wallet {
         self.read_notes(ledger, |nf| !ledger.is_spent(nf))
     }
 
-    /// Recover the notes consumed by this wallet's confirmed withdrawal without
-    /// counting them toward its current balance.
-    pub(crate) fn redeemed(&self, ledger: &Ledger, spend: &SpendBody) -> Result<Inbox> {
-        let notes = self.read_notes(ledger, |nf| {
-            *nf == spend.nullifier || Some(*nf) == spend.second_nullifier
-        })?;
-        ensure!(
-            notes.notes.len() == 1 + usize::from(spend.second_nullifier.is_some())
-                && notes.balance()? == spend.payout.context("missing withdrawal")?.sats
-                && ledger.is_spent(&spend.nullifier)
-                && spend.second_nullifier.is_none_or(|nf| ledger.is_spent(&nf)),
-            "withdrawal does not match recovered notes"
-        );
-        Ok(notes)
-    }
-
     fn read_notes(&self, ledger: &Ledger, include: impl Fn(&Digest) -> bool) -> Result<Inbox> {
         let sk = self.sk();
-        let own = owner(&sk);
-        let dk = self.cold_decap_key();
         let mut notes = Vec::new();
         let mut data = Vec::new();
-        for (i, n) in ledger.notes().iter().enumerate() {
-            let cm = &n.commitment;
-            let Some(opening) = open_note(&dk, cm, &n.memo) else {
-                continue;
-            };
+        for received in self.incoming_view().history(ledger)? {
+            let opening = received.opening;
             let (value, blinding) = (opening.value, opening.blinding);
-            if value == 0 || commitment(value, ASSET, &own, &blinding).ok() != Some(*cm) {
-                continue;
-            }
-            if include(&nullifier(cm, &sk)) {
+            if include(&nullifier(&received.commitment, &sk)) {
                 if !opening.content_type.is_empty() {
                     data.push(opening);
                 }
@@ -171,7 +333,7 @@ impl Wallet {
                     value,
                     sk,
                     blinding,
-                    path: ledger.tree().path(i)?,
+                    path: ledger.tree().path(usize::try_from(received.position)?)?,
                 });
             }
         }
@@ -184,16 +346,27 @@ impl Wallet {
         Ok(notes.remove(0))
     }
 
-    /// One delivery format for every output, including zero-value padding.
+    fn output(owner: Digest, value: u64) -> Result<(OutputNote, Digest)> {
+        let mut blinding = [0u8; 32];
+        fill_random(&mut blinding);
+        let cm = commitment(value, ASSET, &owner, &blinding)?;
+        Ok((
+            OutputNote {
+                value,
+                owner,
+                blinding,
+            },
+            cm,
+        ))
+    }
+
+    /// Individual encapsulation for every output, including zero-value padding.
     fn build_output(
         &self,
         to: Option<&Delivery<'_>>,
+        size: NoteSize,
         value: u64,
     ) -> Result<(OutputNote, SealedNote)> {
-        let mut blinding = [0u8; 32];
-        fill_random(&mut blinding);
-        let owner = to.map_or_else(|| self.owner(), |invoice| invoice.owner);
-        let cm = commitment(value, ASSET, &owner, &blinding)?;
         let own;
         let receiver = match to {
             Some(invoice) => invoice,
@@ -202,13 +375,16 @@ impl Wallet {
                 &own
             }
         };
-        let memo = seal_note(&receiver.ek, &cm, value, &blinding, receiver.attachment)?;
+        let (note, cm) = Self::output(receiver.owner, value)?;
+        let memo = size.seal(
+            &receiver.ek,
+            &cm,
+            value,
+            &note.blinding,
+            receiver.attachment,
+        )?;
         Ok((
-            OutputNote {
-                value,
-                owner,
-                blinding,
-            },
+            note,
             SealedNote {
                 commitment: cm,
                 memo,
@@ -225,71 +401,104 @@ impl Wallet {
     pub fn prove_local_transfer(
         &self,
         ledger: &Ledger,
-        to: &Delivery<'_>,
-        pay_sats: u64,
+        orders: &[(Delivery<'_>, u64)],
         fee: u64,
     ) -> Result<(SpendBody, LocalSpendProof)> {
-        let total = pay_sats.checked_add(fee).context("payment overflow")?;
-        let selected = self.scan(ledger)?.select(total, 1)?;
-        self.prove_transfer_from(ledger, &selected[0], to, pay_sats, fee)
+        let budget = NoteBudget::for_payments(orders, fee)?;
+        let selected = self.scan(ledger)?.select(budget, Inputs::Either)?;
+        self.prove_transfer_from(ledger, selected, orders, fee)
     }
 
-    /// Spend one selected, unspent note from a scan of the current ledger.
+    fn payment_outputs(
+        &self,
+        orders: &[(Delivery<'_>, u64)],
+        available: u64,
+        fee: u64,
+    ) -> Result<Vec<(OutputNote, SealedNote)>> {
+        let change = NoteBudget::for_payments(orders, fee)?.change(available)?;
+        ensure!(
+            orders.iter().all(|(to, _)| to.owner != self.owner())
+                && orders.windows(2).all(|p| p[0].0.owner != p[1].0.owner),
+            "self payment or duplicate recipient"
+        );
+        let size = orders
+            .iter()
+            .map(|(d, _)| d.size)
+            .max()
+            .context("missing recipient")?;
+        if size == NoteSize::PaymentChange {
+            use crate::memo::change::{Opening, seal};
+            let [(to, value)] = orders else {
+                anyhow::bail!("payment with change requires one recipient")
+            };
+            ensure!(to.attachment.is_none(), "no attachment space");
+            let (payment, cm) = Self::output(to.owner, *value)?;
+            let (own, back) = Self::output(self.owner(), change)?;
+            let [incoming, returning] = seal(
+                &to.ek,
+                &self.personal_view(),
+                Opening {
+                    commitment: &cm,
+                    value: *value,
+                    blinding: &payment.blinding,
+                },
+                Opening {
+                    commitment: &back,
+                    value: change,
+                    blinding: &own.blinding,
+                },
+            )?;
+            return Ok(vec![
+                (
+                    payment,
+                    SealedNote {
+                        commitment: cm,
+                        memo: incoming,
+                    },
+                ),
+                (
+                    own,
+                    SealedNote {
+                        commitment: back,
+                        memo: returning,
+                    },
+                ),
+            ]);
+        }
+        let mut outputs = orders
+            .iter()
+            .map(|(to, sats)| self.build_output(Some(to), size, *sats))
+            .collect::<Result<Vec<_>>>()?;
+        if change > 0 {
+            outputs.push(self.build_output(None, size, change)?);
+        }
+        Ok(outputs)
+    }
+
+    /// Spend one or two privately selected notes against one confirmed root.
     pub fn prove_transfer_from(
         &self,
         ledger: &Ledger,
-        input: &InputNote,
-        to: &Delivery<'_>,
-        pay_sats: u64,
+        inputs: Vec<InputNote>,
+        orders: &[(Delivery<'_>, u64)],
         fee: u64,
     ) -> Result<(SpendBody, LocalSpendProof)> {
-        ensure!(pay_sats > 0, "expected positive payment");
-        ensure!(input.sk == self.sk(), "note belongs to another wallet");
-        let change = input
-            .value
-            .checked_sub(pay_sats)
-            .and_then(|v| v.checked_sub(fee))
-            .context("insufficient balance")?;
-        ensure!(change > 0, "expected positive change");
-        let cm_in = commitment(input.value, ASSET, &owner(&input.sk), &input.blinding)?;
-        let nf = nullifier(&cm_in, &input.sk);
-        ensure!(!ledger.is_spent(&nf), "spent note");
-        let root = ledger.tree().root();
-        ensure!(
-            input.path.len() == TREE_DEPTH
-                && input
-                    .path
-                    .iter()
-                    .fold(cm_in, |cm, step| merkle_step(&cm, step))
-                    == root,
-            "note does not match the current ledger"
-        );
+        let outputs = self.outputs_for(&inputs, orders, fee)?;
+        self.local_proof(ledger, inputs, outputs, None, fee)
+    }
 
-        let (outputs, notes) = Self::outputs(vec![
-            self.build_output(Some(to), pay_sats)?,
-            self.build_output(None, change)?,
-        ]);
-
-        let body = SpendBody {
-            anchor: ledger.tree().len(),
-            nullifier: nf,
-            second_nullifier: None,
-            fee,
-            payout: None,
-            notes,
-        };
-        let memo_hash = body.binding(ledger.pool())?;
-        let mut entropy = [0u8; 32];
-        fill_random(&mut entropy);
-        let local = prove_local_spend(
-            &root,
-            &body.to_air_spend(),
-            &memo_hash,
-            input,
-            &outputs,
-            entropy,
-        )?;
-        Ok((body, local))
+    fn outputs_for(
+        &self,
+        inputs: &[InputNote],
+        orders: &[(Delivery<'_>, u64)],
+        fee: u64,
+    ) -> Result<Vec<(OutputNote, SealedNote)>> {
+        ensure!((1..=2).contains(&inputs.len()), "invalid input count");
+        let total = inputs
+            .iter()
+            .try_fold(0u64, |v, n| v.checked_add(n.value))
+            .context("input overflow")?;
+        self.payment_outputs(orders, total, fee)
     }
 
     /// Build a 2-slot withdrawal leaf for recursive aggregation.
@@ -310,8 +519,8 @@ impl Wallet {
         let nf = nullifier(&cm_in, &input.sk);
 
         let (outputs, notes) = Self::outputs(vec![
-            self.build_output(None, change)?,
-            self.build_output(None, 0)?,
+            self.build_output(None, NoteSize::Payment, change)?,
+            self.build_output(None, NoteSize::Payment, 0)?,
         ]);
 
         let body = SpendBody {
@@ -330,7 +539,7 @@ impl Wallet {
             &root,
             &body.to_air_spend(),
             &memo_hash,
-            &input,
+            std::slice::from_ref(&input),
             &outputs,
             entropy,
         )?;
@@ -353,39 +562,55 @@ impl Wallet {
             .context("insufficient balance for single withdrawal")?;
         let mut outputs = Vec::new();
         if change > 0 {
-            outputs.push(self.build_output(None, change)?);
+            outputs.push(self.build_output(None, NoteSize::Payment, change)?);
         }
         self.prove_spend(verifier, ledger, vec![input], outputs, Some(payout), fee)
     }
 
-    /// Send an encrypted payment and keep the change. A payment may use a
-    /// previously received note even if this wallet made no bitcoin deposit.
-    pub fn pay(&self, ledger: &Ledger, to: &Delivery<'_>, sats: u64) -> Result<Envelope> {
-        ensure!(sats > 0, "expected positive payment");
-        let inputs = self.scan(ledger)?.select(sats, 2)?;
-        let total = inputs.iter().map(|n| n.value).sum::<u64>();
-        let outputs = vec![
-            self.build_output(Some(to), sats)?,
-            self.build_output(None, total - sats)?,
-        ];
+    /// Send to one recipient with change, or two explicitly priced recipients
+    /// when one or two input notes exactly cover both payments.
+    pub fn pay(&self, ledger: &Ledger, orders: &[(Delivery<'_>, u64)]) -> Result<Envelope> {
+        let budget = NoteBudget::for_payments(orders, 0)?;
+        let inputs = self.scan(ledger)?.select(budget, Inputs::Either)?;
+        self.pay_from(ledger, inputs, orders)
+    }
+
+    pub(crate) fn pay_from(
+        &self,
+        ledger: &Ledger,
+        inputs: Vec<InputNote>,
+        orders: &[(Delivery<'_>, u64)],
+    ) -> Result<Envelope> {
+        let outputs = self.outputs_for(&inputs, orders, 0)?;
         self.prove_spend(SingleVerifier::Sha256V2, ledger, inputs, outputs, None, 0)
     }
 
-    /// Withdraw this wallet's entire balance. Bitcoin fees are paid separately.
-    pub fn close(&self, ledger: &Ledger, payout: Payout) -> Result<Envelope> {
-        let inbox = self.scan(ledger)?;
-        ensure!(
-            payout.sats == inbox.balance()?,
-            "payout must equal the full balance"
-        );
-        self.prove_spend(
-            SingleVerifier::Sha256V2,
-            ledger,
-            inbox.notes,
-            Vec::new(),
-            Some(payout),
-            0,
-        )
+    /// Withdraw one or two notes to one payout. For larger inboxes use
+    /// `Inbox::withdrawals` to prepare independently spendable outputs.
+    pub fn close(&self, ledger: &Ledger, payout: Payout) -> Result<(SpendBody, LocalSpendProof)> {
+        self.withdraw_from(ledger, self.scan(ledger)?.notes, payout)
+    }
+
+    fn local_proof(
+        &self,
+        ledger: &Ledger,
+        inputs: Vec<InputNote>,
+        pairs: Vec<(OutputNote, SealedNote)>,
+        payout: Option<Payout>,
+        fee: u64,
+    ) -> Result<(SpendBody, LocalSpendProof)> {
+        let (body, inputs, outputs) = self.spend_parts(ledger, inputs, pairs, payout, fee)?;
+        let mut entropy = [0; 32];
+        fill_random(&mut entropy);
+        let proof = prove_local_spend(
+            &ledger.tree().root(),
+            &body.to_air_spend(),
+            &body.binding(ledger.pool())?,
+            &inputs,
+            &outputs,
+            entropy,
+        )?;
+        Ok((body, proof))
     }
 
     /// Merge two unspent notes with an optional withdrawal and encrypted attachment.
@@ -406,32 +631,40 @@ impl Wallet {
             .and_then(|v| v.checked_sub(payout.map_or(0, |p| p.sats)))
             .and_then(|v| v.checked_sub(fee))
             .context("insufficient consolidated balance")?;
-        let mut pairs = vec![self.build_output(Some(to), pay_sats)?];
+        let mut pairs = vec![self.build_output(Some(to), to.size, pay_sats)?];
         if change > 0 {
-            pairs.push(self.build_output(None, change)?);
+            pairs.push(self.build_output(None, to.size, change)?);
         }
         self.prove_spend(verifier, ledger, inbox.notes, pairs, payout, fee)
     }
 
-    fn prove_spend(
+    fn spend_parts(
         &self,
-        verifier: SingleVerifier,
         ledger: &Ledger,
         mut notes: Vec<InputNote>,
         pairs: Vec<(OutputNote, SealedNote)>,
         payout: Option<Payout>,
         fee: u64,
-    ) -> Result<Envelope> {
+    ) -> Result<(SpendBody, Vec<InputNote>, Vec<OutputNote>)> {
         let own = self.owner();
         ensure!(
             (1..=2).contains(&notes.len()),
             "a single proof spends one or two notes"
         );
+        let root = ledger.tree().root();
         let mut markers = notes
             .iter()
             .map(|n| {
+                ensure!(n.sk == self.sk(), "note belongs to another wallet");
                 let cm = commitment(n.value, ASSET, &own, &n.blinding)?;
-                Ok(nullifier(&cm, &n.sk))
+                let marker = nullifier(&cm, &n.sk);
+                ensure!(!ledger.is_spent(&marker), "spent note");
+                ensure!(
+                    n.path.len() == TREE_DEPTH
+                        && n.path.iter().fold(cm, |cm, step| merkle_step(&cm, step)) == root,
+                    "note does not match the current ledger"
+                );
+                Ok(marker)
             })
             .collect::<Result<Vec<_>>>()?;
         if let [a, b] = markers.as_slice() {
@@ -450,6 +683,19 @@ impl Wallet {
             payout,
             notes: sealed,
         };
+        Ok((body, notes, outputs))
+    }
+
+    fn prove_spend(
+        &self,
+        verifier: SingleVerifier,
+        ledger: &Ledger,
+        notes: Vec<InputNote>,
+        pairs: Vec<(OutputNote, SealedNote)>,
+        payout: Option<Payout>,
+        fee: u64,
+    ) -> Result<Envelope> {
+        let (body, notes, outputs) = self.spend_parts(ledger, notes, pairs, payout, fee)?;
         let root = ledger.tree().root();
         let memo_hash = body.binding(ledger.pool())?;
         let mut entropy = [0u8; PROVER_ENTROPY_BYTES];
@@ -476,3 +722,7 @@ impl Default for Wallet {
         Self::new()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/rounds/outputs.rs"]
+mod tests;

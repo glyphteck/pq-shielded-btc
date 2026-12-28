@@ -15,7 +15,7 @@ use sba_core::{
 use sba_indexer::{ChainSource, Deployment, Indexer, RejectReason, ReplayState};
 use serde::{Deserialize, Serialize};
 use transfer::{ACTIVATION, BURN, DEPOSITS, FIRST_ATTEMPT, PAYOUT, VALUE, WITHDRAWAL};
-pub use transfer::{WalletScan, create};
+pub use transfer::{WalletScan, classical, create};
 
 #[cfg(test)]
 mod tests;

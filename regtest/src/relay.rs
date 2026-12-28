@@ -22,8 +22,8 @@ fn send(route: &[u8], tx: &Transaction) -> Result<()> {
     mix::submit(route, &packet(tx)?)
 }
 
-/// The wallet can release only a transaction it produced for an approved
-/// payment. The driver supplies a witness id and the batch address.
+/// Release an approved spend by witness id. This includes a complete joint
+/// payment retained by a wallet that did not contribute a signing input.
 #[derive(Default)]
 pub struct Outbox(BTreeMap<Wtxid, Transaction>);
 
@@ -55,20 +55,6 @@ impl<S: Source> Pending<S> {
     pub fn deliver(self) -> Result<Transaction> {
         deliver(vec![self])?.pop().context("missing transaction")
     }
-}
-
-// A joint payout is assembled from several witnesses. Only the assembler has
-// the complete transaction, so it sends the final packet itself.
-impl Source for Transaction {
-    fn submit(&self, id: Wtxid, route: Vec<u8>) -> Result<()> {
-        ensure!(id == self.compute_wtxid());
-        send(&route, self)
-    }
-}
-
-pub fn assembled(tx: Transaction) -> Result<Transaction> {
-    let id = tx.compute_wtxid();
-    Pending::new(tx, id).deliver()
 }
 
 /// Open a batch only when all signers are ready. Deliver only real transactions.

@@ -224,11 +224,46 @@ fn hashstone(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Only public output data is passed by the independent Core reader.
+/// This does not enroll any of the example scripts in a funded wallet.
+fn addresses() -> Result<()> {
+    use bitcoin::{Address, Network, ScriptBuf};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Output {
+        root: String,
+        script: String,
+        address: String,
+    }
+    let outputs: Vec<Output> = serde_json::from_reader(std::io::stdin().lock())?;
+    ensure!(outputs.len() == 14, "missing BIP 360 constructions");
+    for output in &outputs {
+        let mut root = [0; 32];
+        hex::decode_to_slice(&output.root, &mut root)?;
+        let script = ScriptBuf::from_bytes(glyphteck_payments::p2mr(root));
+        ensure!(
+            hex::encode(script.as_bytes()) == output.script,
+            "wrong P2MR script"
+        );
+        let address = Address::from_script(&script, Network::Bitcoin)?;
+        ensure!(
+            address.to_string() == output.address && address.script_pubkey() == script,
+            "wrong P2MR address"
+        );
+    }
+    println!(
+        "BIP 360   {} wallet outputs and addresses   verified",
+        outputs.len()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let files = env::args_os().skip(1).collect::<Vec<_>>();
     let [verifier, standard, long, old, new, additional, spends] = files.as_slice() else {
         bail!("run python3 research/run.py vectors")
     };
+    addresses()?;
     let node = Path::new(verifier);
     use Profile::{Current, Historical};
     compare(

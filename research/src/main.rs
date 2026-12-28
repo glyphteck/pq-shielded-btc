@@ -1,5 +1,6 @@
 use glyphteck_proof_research::{
-    funded::{Costs, RATE, Round, create},
+    SignatureRound,
+    funded::{Costs, RATE, Round, create, quote},
     program::Programs,
     shrincsnet,
 };
@@ -44,6 +45,20 @@ fn main() -> anyhow::Result<()> {
     match args.as_slice() {
         [cmd] if cmd == "images" => Programs::print_ids(),
         [cmd] if cmd == "shrincsnet" => shrincsnet::read(),
+        [cmd, file] if cmd == "signatures" => glyphteck_regtest::round::create(
+            "signatures",
+            std::path::Path::new(file),
+            SignatureRound::create,
+            SignatureRound::replay,
+        ),
+        [cmd, file] if cmd == "check-signatures" => {
+            let round: SignatureRound = glyphteck_regtest::round::read(std::path::Path::new(file))?;
+            round.replay()
+        }
+        [cmd, plan] if cmd == "quote" => {
+            println!("{}", serde_json::to_string_pretty(&quote(plan)?)?);
+            Ok(())
+        }
         [cmd, file] if cmd == "replay" => replay(&Round::read(file)?),
         [cmd, plan, file] if cmd == "create" => glyphteck_regtest::round::create(
             "research",
@@ -58,7 +73,7 @@ fn main() -> anyhow::Result<()> {
             })
         }
         _ => anyhow::bail!(
-            "expected replay <blocks.json>, create <plan.json> <blocks.json>, scale <plan.json>, images or shrincsnet"
+            "expected quote <plan.json>, replay <blocks.json>, create <plan.json> <blocks.json>, scale <plan.json>, signatures <blocks.json>, check-signatures <blocks.json>, images or shrincsnet"
         ),
     }
 }

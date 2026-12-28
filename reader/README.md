@@ -1,6 +1,8 @@
 # verify a public bitcoin history
 
-the [stock reader](src/lib.rs) submits the recorded blocks to a temporary, disconnected bitcoin core node, asks the stock round verifier to check the proofs and settlement, and reconciles its claimed publications and spends with [the l1 block reader](../l1/src/bitcoin_vault.rs). the report describes public backing and payouts. it does not confer control of any output.
+the [stock reader](src/lib.rs) submits the recorded blocks to a temporary, disconnected bitcoin core node. the payment library reconstructs the witness transcript and checks its proofs and payouts. the [l1 block reader](../l1/src/bitcoin_vault.rs) independently reconciles the block hash, spends and public data outputs. the report describes public backing and payouts. it confers no authority to spend.
+
+for a single payment, use the [checkpointed light client](../INDEX.md#verify-a-shielded-round-without-proving). it checks transaction and witness inclusion against an independently chosen bitcoin checkpoint. it does not validate the complete chain.
 
 from the repository root, put a trusted `bitcoind` on the path. the [included node](../BITCOIN.md) runs ordinary bitcoin rules. no wallet keys or remote endpoint are required.
 

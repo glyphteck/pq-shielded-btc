@@ -1,3 +1,7 @@
-[
-  { "to": "charlie", "sats": 210000, "attachment": { "content_type": "text/plain", "payload": [104, 105] } }
-]
+{
+  "limits": { "max_pending_sats": 640000, "max_age_blocks": 12, "min_other_withdrawals": 0 },
+  "windows": [
+    [],
+    [ {"to": "charlie", "sats": 210000, "attachment": {"content_type": "text/plain", "payload": [104, 105]}} ]
+  ]
+}
