@@ -1,13 +1,29 @@
 # working on pq shielded btc
 
-read [the overview](README.md) and [what each component verifies](BOUNDARIES.md) before editing. start with the smallest relevant public example. use disposable keys and disconnected bitcoin regtest for all local checks. the ordinary node and wallet sdk are separate from experimental payment and consensus rules.
+read [the overview](README.md) and [what each component verifies](BOUNDARIES.md) before editing. run commands from the repository root unless a guide says otherwise. inspect `git status --short --branch` and `git diff` before changing shared files.
+
+**use public fixtures, disposable keys and disconnected regtest only.** keep peer networking off. never open a personal wallet, send funds or submit reports automatically. [private reporting](SECURITY.md) covers security concerns.
+
+## choose the project
+
+| working on | first stop | smallest example or check |
+| --- | --- | --- |
+| ordinary bitcoin node | [fork and upstream delta](BITCOIN.md#upstream-provenance-and-updates), [local integration](bitcoin/contrib/glyphteck/) | [build and check the node](BITCOIN.md#build-the-node) |
+| l1 wallet, providers, inscriptions or escrow | [native wallet](l1/WALLET.md), [javascript hosts](l1/js/README.md), [escrow](BOUNDARIES.md#l1-wallet-and-escrow) | [offline payment](l1/examples/payment.rs), [wallet checks](CONTRIBUTING.md#ordinary-bitcoin-checks) |
+| shielded payments on ordinary bitcoin | [cli](src/main.rs), [library](src/lib.rs), [code owners below](#choose-the-owner) | [read a public recording](RECEIPT.md#reproduce-the-receipt) |
+| verifying history in another application | [disconnected readers](reader/README.md), [checkpointed receipts](INDEX.md#verify-a-shielded-round-without-proving) | [public fixture](fixtures/regtest.json), [node.js report](l1/js/vault.js) |
+| modified consensus | [research runner](research/run.py), [rules](research/PROTOCOL.md) | [research replay](research/README.md#run-the-optional-build) |
+| comparisons with other protocols | [separate studies](experiments/README.md), [research review](RESEARCH.md) | [published measurements](COMPARISON.md) |
+
+the root cargo workspace covers the stock round, [delivery](delivery/src/lib.rs) and [regtest](regtest/src/lib.rs). choose the [right manifest and checks](CONTRIBUTING.md#local-checks) for other projects. the ordinary node is built with cmake. preserve the [upstream source and notices](BITCOIN.md#upstream-provenance-and-updates) and [vendored pins](vendor/README.md). use this repository’s [contributing guide](CONTRIBUTING.md), including when a bundled upstream readme assumes a different working directory or source tree.
 
 ## choose the owner
 
 | question | start here |
 | --- | --- |
-| how do ordinary transactions and reorgs work? | [l1 wallet and providers](l1/README.md), [node and interoperability checks](BITCOIN.md) |
-| how does a separate app verify a shielded history? | [disconnected readers](reader/README.md) |
+| where does an ordinary payment resume? | [review and journal](l1/src/bitcoin_journal.rs), [native wallet](l1/src/wallet.rs), [js actions](l1/js/actions.js), [reorg checks](BITCOIN.md#check-interoperability) |
+| how is a single escrow deposit recovered? | [agreement](l1/src/bitcoin_escrow/agreement.rs), [funding](l1/src/bitcoin_escrow/funding.rs), [settlement](l1/src/bitcoin_escrow/settlement.rs), [chain observation](l1/src/bitcoin_escrow/observe.rs) |
+| what can a light client verify? | [index cli](src/index_cli.rs), [checkpoint](src/index.rs), [inclusion](src/inclusion.rs), [offline signet sample](INDEX.md#read-a-public-signet-transaction) |
 | what did bitcoin confirm? | [public replay](src/carrier.rs), [accounting](src/chain.rs), [index and receipts](INDEX.md), [receipt example](examples/receipt.rs) |
 | who pays, signs and receives change? | [settlement](src/settlement.rs), [joint signing](src/joint.rs), [participant](src/participant.rs) |
 | who can see private transfers? | [plan](src/plan.rs), [public groups](src/visibility.rs), [wallet instructions](src/payments.rs), [round rules](src/clearing.rs), [comparison test](tests/rounds/private_payments.rs) |
@@ -23,7 +39,7 @@ read [the overview](README.md) and [what each component verifies](BOUNDARIES.md)
 ## make a reproducible change
 
 - keep the default build independent of the research node and prover. amounts use integer sats. keep proof checks, bitcoin consensus and mempool policy distinct.
-- use the [focused checks](CONTRIBUTING.md#local-checks). begin with a public fixture. generating a fresh round can take hours and creates disposable wallet state.
+- begin with a [focused check](CONTRIBUTING.md#local-checks). the python reader checks public accounting. full replay needs a trusted local daemon. [fresh creation](REPRODUCING.md#create-a-round) can take hours and writes private wallet state. keep generated output outside tracked fixtures.
 - for a wire change, update the format description, its reader and the corresponding fixture together. regenerate fixtures using the documented commands. never edit hashes, verifier pins or measured results to silence a mismatch.
-- work only on local test data. keep peer networking off. never read a personal wallet, send funds or submit reports automatically. follow [private reporting](SECURITY.md) for security concerns.
+- keep [offline signet inclusion](INDEX.md#read-a-public-signet-transaction) separate from downloads and signing. `signet.py` and `tests/signet_history.py` contact a public service by default. use the [loopback transport check](tests/signet_transport.py) for local work.
 - include the changed behavior, commands run and any remaining uncertainty in the handoff. keep secrets, local paths and raw logs out of shared output.

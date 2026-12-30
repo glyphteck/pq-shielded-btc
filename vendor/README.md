@@ -2,6 +2,8 @@
 
 the stock prover uses [Plonky3-recursion at 3a69ba61f713c8400b14eb3d8f0e52caa13512c7](https://github.com/Plonky3/Plonky3-recursion/tree/3a69ba61f713c8400b14eb3d8f0e52caa13512c7). this directory includes the upstream workspace manifest, library packages, test utilities, their examples and tests, readme and both [MIT](plonky3/LICENSE-MIT) and [Apache 2.0](plonky3/LICENSE-APACHE) license files. cargo resolves the three direct circuit dependencies from this tree. the separate Plonky3 field and proof crates remain in the lockfile.
 
+the upstream readmes also link to chapters under `book/`. this import omits that folder. use the [book at the pinned revision](https://github.com/Plonky3/Plonky3-recursion/tree/3a69ba61f713c8400b14eb3d8f0e52caa13512c7/book) for those references. the [import inventory](#review-the-import) lists the paths kept here.
+
 ## what changed
 
 two source files differ from that revision. the additions adapt the [hashed statement patch](https://github.com/77ph/shielded-bitcoin/blob/0d5d54971ec917ecc3ba03751aedc09ffac94cf2/experiments/plonky3-transfer/hashed-statement.patch) and [batch prototype](https://github.com/77ph/shielded-bitcoin/blob/0d5d54971ec917ecc3ba03751aedc09ffac94cf2/experiments/plonky3-transfer/sb_batch.rs) by PostCryptum Research, copyright 2026, under [Apache 2.0](../LICENSE).

@@ -2,13 +2,25 @@
 
 a wallet can ask for public blocks without sending an address, a viewing key or a list of notes. the [indexer](src/index.rs) keeps block headers, matching transactions and their bitcoin inclusion paths. a separate reader checks those paths, reconstructs the payment history and verifies its proofs. the reader needs an independent bitcoin checkpoint.
 
-## read a public signet transaction
+[cli setup](#set-up-the-cli) · [offline signet sample](#read-a-public-signet-transaction) · [stock receipt](#verify-a-shielded-round-without-proving) · [verification limits](#what-a-light-client-verifies) · [local payout search](#find-a-payout-locally) · [network access](#download-signet-blocks)
 
-the [sample](fixtures/signet-inclusion.json) is an inclusion receipt for [a transaction published by 77ph](https://github.com/77ph/shielded-bitcoin/blob/0d5d54971ec917ecc3ba03751aedc09ffac94cf2/README.md#L58-L74). it uses a different payment protocol. this check reads the transaction and its witness offline. it makes no claim about the payment inside.
+## set up the cli
+
+run these commands once from the repository root for the examples that use `"$btc"`. use a recent rust toolchain with cargo and a C compiler. keep the examples in the same shell. if a cargo configuration overrides the target directory, set `btc` to the actual release binary. use fresh output names under `target/`. the [writer](regtest/src/round.rs) never replaces an existing receipt.
 
 ```sh
 cargo build --release --locked --bin pq-shielded-btc
-btc=target/release/pq-shielded-btc
+btc="${CARGO_TARGET_DIR:-target}/release/pq-shielded-btc"
+mkdir -p target
+```
+
+the [public signet sample](#read-a-public-signet-transaction) and [stock receipt](#verify-a-shielded-round-without-proving) use local files. neither needs a daemon or keys. [downloading blocks](#download-signet-blocks) and [preparing signed transactions](#prepare-a-signet-round) are separate operations.
+
+## read a public signet transaction
+
+after [setting up the cli](#set-up-the-cli), check the [sample inclusion receipt](fixtures/signet-inclusion.json) for [a transaction published by 77ph](https://github.com/77ph/shielded-bitcoin/blob/0d5d54971ec917ecc3ba03751aedc09ffac94cf2/README.md#L58-L74). it uses a different payment protocol. this check reads the transaction and its witness offline. it makes no claim about the payment inside.
+
+```sh
 txid=c5437cdf8742d45b836bdd9d5f02b8f6ba0e637f3cb5791905f02b28b0e37eff
 hash=000000077a8c785224e47c6817f7c99efaf2d77a57edd87543043c4ac93af953
 "$btc" index tx fixtures/signet-inclusion.json signet 335323 "$hash" "$txid"
@@ -16,10 +28,12 @@ hash=000000077a8c785224e47c6817f7c99efaf2d77a57edd87543043c4ac93af953
 
 expect position 432 (counting from zero) and witness transaction id `98dbd8bfa4aca9d7a9fb43b352fa9cbd7431d914a6f6b19f8033b45c7dfa7e6f`. one confirmation means the receipt ends at the block containing that transaction. compare the [block hash](https://mempool.space/signet/block/000000077a8c785224e47c6817f7c99efaf2d77a57edd87543043c4ac93af953) with your own signet node.
 
-to reproduce the 5,187-byte file from the public block, run the following with fresh output paths. the local index includes the watch list. the exported receipt omits it. the service sees the requesting IP, time and block range. transaction selection happens on your machine.
+## download signet blocks
+
+**this step contacts a public service by default.** to reproduce the 5,187-byte file, keep the [cli and sample variables](#read-a-public-signet-transaction) in the same shell and use fresh output paths. the local index includes the watch list. the exported receipt omits it. the service sees the requesting IP, time and block range. transaction selection happens on your machine.
 
 ```sh
-python3 -B signet.py target/signet.json --start 335323 --through 335323 --watch "$txid"
+python3 -B signet.py target/signet.json --binary "$btc" --start 335323 --through 335323 --watch "$txid"
 "$btc" index inclusion target/signet.json signet 335323 "$hash" "$txid" target/tx.json
 cmp fixtures/signet-inclusion.json target/tx.json
 ```
@@ -31,7 +45,7 @@ the sample’s SHA-256 is `5d50042012f5e73520f6626994f6c6932a7ecc30fda13ce3eda28
 the Esplora reader uses `curl`. to send both hostname resolution and block requests through an existing local SOCKS5 listener, add `--socks5-port "$port"` on **each** read. an unavailable proxy stops the read. this option is incompatible with `--source core`. the provider still sees the requested block range. the proxy operator and traffic patterns matter. [the transport check](tests/signet_transport.py) uses local services only.
 
 ```sh
-python3 -B signet.py target/signet.json --through 335324
+python3 -B signet.py target/signet.json --binary "$btc" --through 335324
 ```
 
 the synchronizer finds a common checkpoint and requests one endpoint hash per batch of up to 32 blocks. it downloads each batch backwards using the [previous block hash in each header](https://developer.bitcoin.org/reference/block_chain.html#block-headers). it checks the header against the requested hash before following that link. the [rust reader](src/index_cli.rs) processes the staged blocks in ascending order and verifies the resulting index.
@@ -40,7 +54,7 @@ the downloader installs the new file only after the last requested height and ha
 
 ## verify a shielded round without proving
 
-the [stock recording](RECEIPT.md) contains a complete payment from deposits to collection. the full [node replay](REPRODUCING.md) is the reference for its bitcoin validity. use the published checkpoint and settlement transaction id, or obtain them independently from your node.
+start with [cli setup](#set-up-the-cli). the [stock recording](RECEIPT.md) contains a complete payment from deposits to collection. the full [node replay](REPRODUCING.md) is the reference for its bitcoin validity. use the published checkpoint and settlement transaction id, or obtain them independently from your node.
 
 ```sh
 "$btc" index recording fixtures/regtest.json target/round.json
@@ -145,7 +159,7 @@ the [index](src/index.rs) follows each committed reward outpoint until the last 
 
 ## prepare a signet round
 
-this path is for disposable public signet coins. it writes public requests and raw signed transactions. it has no broadcast command. use a separate private directory for the session, keep its name stable, and read the [recovery limits](BOUNDARIES.md#backup-requirements). the local runner models several wallets on one machine. its operator can see all orders and keys.
+this separate workflow uses the [cli](#set-up-the-cli) and disposable public signet coins. it writes public requests and raw signed transactions. it has no broadcast command. use a separate private directory for the session, keep its name stable, and read the [recovery limits](BOUNDARIES.md#backup-requirements). the local runner models several wallets on one machine. its operator can see all orders and keys.
 
 start with the [signer setup](REPRODUCING.md#create-a-round) and a [plan](REPRODUCING.md#write-a-payment-plan) with an empty `refunds` array. the artificial cancellation exercise belongs to regtest.
 
@@ -160,7 +174,7 @@ the `derived` request uses a 77-byte push including the four-byte tag. the whole
 after funding confirms, index the deposit interval. use the [stock 32.1 node](BITCOIN.md) with a matching `bitcoin-cli -signet` on loopback. local checks include the branch, unspent funding outputs, relevant mempool spends and admission of the proposed transactions. each wallet verifies its own deposit inclusion proof. settlement generates expensive new proofs and signatures.
 
 ```sh
-python3 -B signet.py "$session/index.json" --source core --start "$first" --through "$tip"
+python3 -B signet.py "$session/index.json" --binary "$btc" --source core --start "$first" --through "$tip"
 "$btc" signet settle "$plan" "$session/invoices.json" "$session/index.json" "$session/package.json" 4
 ```
 

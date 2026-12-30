@@ -15,6 +15,8 @@ first decide what the recipient should be able to do if the other parties disapp
 | receive a private balance while offline and withdraw alone | [direct research payment](research/README.md#independent-payments) | requires new bitcoin rules. the sender confirms the payment. recover from a seed and validated blocks, then prove the withdrawal locally |
 | choose when to settle a private offer after the sender leaves | [sealed research offer](research/README.md#independent-payments) | same new rules. keep the packet and prove settlement against the current pool coin. until then the sender can still spend the note |
 
+[stock measurements](#eight-transfers-on-stock-bitcoin) · [total cost](#price-a-whole-round) · [continuing pool](#payments-in-a-continuing-pool) · [independent exits](#independent-exit-experiments) · [reproduction](#check-the-measurements)
+
 ## eight transfers on stock bitcoin
 
 a virtual byte (vB) is a unit of block space. for these recordings, a miner charges two sats per vB. the service fee, if selected, is 5,000 sats **per publication parent**, independent of its size. the following rows use one parent, one initial note per payer and two encrypted outputs per payment. each payer already has a synthetic opening balance. the paid and direct variants publish identical payment data within a proof profile.

@@ -14,7 +14,35 @@ use the [reproduction form](https://github.com/glyphteck/pq-shielded-btc/issues/
 
 ## local checks
 
-pick the smallest check that covers the change. the full workspace command below includes the focused rust tests, so run it once when a change spans the workspace.
+[ordinary node and wallet](#ordinary-bitcoin-checks) · [stock recordings](#stock-round-checks) · [candidate blocks](#candidate-blocks) · [rust workspace](#rust-checks) · [reproduction](#reproduce-a-result)
+
+for a fresh checkout, run the [public accounting example](README.md#replay-the-public-round) first. it reads only the checked-in recording and parser. use [the full receipt](RECEIPT.md#reproduce-the-receipt) to distinguish what needs a daemon and proof verification.
+
+run commands from the repository root. choose the smallest check for the component you changed. use python 3.12+ for the public recording tools. cargo may fetch dependencies on the first build. each workspace has its own lockfile. use `--locked` with the matching manifest.
+
+| component | scope and entry point |
+| --- | --- |
+| [ordinary node](BITCOIN.md) | cmake under [bitcoin/](bitcoin/). [interoperability targets](BITCOIN.md#check-interoperability) use the built daemon and files from the enclosing repository |
+| [wallet sdk](l1/Cargo.toml) | `l1/` and its [effect driver](l1/effects/). [native, javascript and escrow checks](#ordinary-bitcoin-checks) |
+| [stock round](Cargo.toml) | the default is the root package. [rust checks](#rust-checks) with `--workspace` also cover [delivery](delivery/) and [regtest](regtest/) |
+| [public readers](reader/Cargo.toml) | select [stock or research](reader/README.md) by package. the daemon must match the recording |
+| [modified node and programs](research/Cargo.toml) | [research build](research/README.md#run-the-optional-build) uses its own daemon, programs and fixtures |
+| [protocol comparisons](experiments/Cargo.toml) | [separate experiments](experiments/README.md) have their own dependencies and assumptions |
+
+a root `cargo test --workspace` covers only the stock workspace. for a shared change, follow its consumers too. for example, the [research client](research/Cargo.toml) also uses delivery and regtest, and both [readers](reader/README.md) use l1.
+
+### ordinary bitcoin checks
+
+| changed area | first check | needs |
+| --- | --- | --- |
+| wallet review, storage or recovery | `cargo run --locked --manifest-path l1/Cargo.toml --example payment` | rust, C compiler, [in-memory hosts](l1/examples/offline/mod.rs) |
+| [escrow agreement and spend rules](l1/src/bitcoin_escrow/tests.rs) | `cargo test --locked --manifest-path l1/Cargo.toml --lib bitcoin_escrow::tests` | rust and C compiler. these tests cover wallet logic, with [account integration](l1/js/README.md#escrow-host) separate |
+| wallet and effect driver | `cargo test --locked --manifest-path l1/Cargo.toml --workspace` | rust and C compiler |
+| node.js report parsing | `node --test l1/tests/vault.mjs` | node.js with json import attributes. the test uses [synthetic reports](l1/tests/vault.mjs) |
+| javascript wallet | `node --test l1/tests/javascript.mjs` | node.js and [matching generated bindings](l1/README.md#javascript) |
+| daemon, sdk or stock replay together | [choose the matching cmake target](BITCOIN.md#check-interoperability) | local core build and the prerequisites for that target |
+
+### stock round checks
 
 | changed area | first check | needs |
 | --- | --- | --- |
@@ -23,7 +51,7 @@ pick the smallest check that covers the change. the full workspace command below
 | signet block download and interruption handling | `python3 -IB tests/signet_transport.py` | python, curl and loopback |
 | timing of deposits, disclosures or payout spends | [candidate blocks](#candidate-blocks) | python and the prebuilt stock node |
 | core RPC responses and mempool observations | `CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p glyphteck-regtest --lib` | rust and a C compiler, no proof engine |
-| wallet input selection | [rust tests](#rust-checks) with the `selection_tests` filter | stock rust workspace |
+| stock wallet input selection | [rust tests](#rust-checks) with the `selection_tests` filter | stock rust workspace |
 | [offline exit review](src/channel/exit/review.rs) and [deadline budgets](src/channel/exit/plan.rs) | [rust tests](#rust-checks) with the `channel::exit::plan::tests` filter | stock rust workspace, no node |
 
 before generating proofs, check the arithmetic of all published examples in [tests/rounds](tests/rounds). this [independent check](tests/plan_amounts.py) needs only python 3.12 or later. it enumerates possible one-note and two-note spends, tracks change and receipts, and looks for a way to close within the matching rules. it reads **all** participants’ synthetic orders together. never put private orders in the test directory.
@@ -69,7 +97,7 @@ python3 -IB tests/block_proposals.py --configfile=target/bitcoin/test/config.ini
 
 ### rust checks
 
-the ordinary workspace tests check [funding and fees](tests/settlement.rs), [receipt completeness](tests/rounds/index.rs), [recovery](tests/rounds/contributions.rs), payment rules, indexing and the wallet journals. they need rust and a native build toolchain. cargo fetches dependencies on the first build. the tests reuse recorded proofs and require neither a bitcoin daemon nor the PQSB signer. the command below includes the selection tests.
+the stock workspace tests check [funding and fees](tests/settlement.rs), [receipt completeness](tests/rounds/index.rs), [recovery](tests/rounds/contributions.rs), payment rules, indexing and the wallet journals. they need rust and a native build toolchain. cargo fetches dependencies on the first build. the tests reuse recorded proofs and require neither a bitcoin daemon nor the PQSB signer. the command below includes the selection tests.
 
 **during development.** use a single test profile and target directory across edits. this command omits debug symbols and keeps assertions and integer overflow checks. to exercise just one owner, add a filter after the final `--`, for example `channel::exit::plan::tests`.
 
@@ -85,7 +113,7 @@ on december 28, an empty test cache on one cloud core took 4 minutes 12 seconds 
 cargo test --release --locked --timings --workspace --lib --tests -- --test-threads=1
 ```
 
-if you need to check rust types as you edit, `cargo check --locked --release --lib --tests` skips the final executable build. on a warm cloud target a wallet change took 14 seconds to check. running the library tests required another three minutes of compilation. review formatting before compiling. even a whitespace edit to the [vendored recursion crate](vendor/README.md) triggered over nine minutes of recompilation on one core. `cargo fmt --all -- --check` reports differences without editing sources.
+to check the root package on a warm release build, `cargo check --locked --release --lib --tests` skips the final executable build. use the package-specific formatting command below to keep [vendored recursion sources](vendor/README.md) out of the review.
 
 in a december 27 development run, compiling release tests took 17 minutes 27 seconds. the 104 tests then ran in 1.99 seconds. reusing the target, a later library edit compiled in 2 minutes 54 seconds. a shared dependency change rebuilt six test executables in 6 minutes 4 seconds and their 106 tests ran in 2.23 seconds. timings depend on the build machine and revision. [creating a new round](REPRODUCING.md#create-a-round) adds proving and signing and can take hours.
 
@@ -137,7 +165,8 @@ cargo test --release --locked --manifest-path research/Cargo.toml --lib -- --noc
   sealed_authorizations_require_the_pool_recipient_and_verified_spend \
   independent_receipts_follow_live_markers_and_undo a_pruned_holder_keeps_spending_across_unrelated_deposits
 cargo test --release --locked --manifest-path research/Cargo.toml --lib -- --ignored --test-threads=1 \
-  independent_funding_binds_the_live_coin_and_historical_receipts pruned_wallet_replays_only_the_selected_verified_prefix
+  independent_funding_binds_the_live_coin_and_historical_receipts pruned_wallet_replays_only_the_selected_verified_prefix \
+  local_recovery_matches_the_verified_stream_across_closure_and_rollback
 ```
 
 the optional [research wallet checks](research/tests/rounds/wallet.rs) exercise authorization and the resulting pool state directly. they use the research workspace dependencies. there is no new program image or proof to generate here.
@@ -216,11 +245,7 @@ cargo test --release --locked --lib measure_sixteen_encrypted_transfers_through_
 cargo test --release --locked --lib a_returning_funder_can_reclaim_before_and_after_parent_authorization -- --ignored --nocapture
 ```
 
-use [the experiment guide](COMPARISON.md) for the order of the dependent benchmarks. the [classical and signet controls](experiments/README.md) have a separate workspace. their positive tests do not certify the stock payment protocol.
-
-for ordinary bitcoin changes, start with the [standalone sdk](l1/README.md#checks). [the node guide](BITCOIN.md) describes the core base, the local changes and isolated interoperability checks. keep the sdk usable without the daemon and keep experimental consensus changes inside the [research node](research/README.md).
-
-the optional [research build](research/README.md#run-the-optional-build) has its own workspace and lockfile. a change to shared regtest or delivery code affects both. use the section below for the relevant replay. check [what each command proves](REPRODUCING.md#observations) before drawing conclusions.
+use [the experiment guide](COMPARISON.md#generate-fresh-measurements) for the order of dependent measurements. [the observation guide](REPRODUCING.md#observations) explains what each result establishes.
 
 ## reproduce a result
 
@@ -266,7 +291,7 @@ a reproduction report is useful even when everything matches. include the source
 
 ## reuse and credit
 
-the project uses the [Apache License 2.0](LICENSE). you retain the copyright in your contributions. contributions submitted for inclusion use the same license. identify the source and license of any third-party material you add and preserve applicable [notices](NOTICE).
+the project uses the [Apache License 2.0](LICENSE). you retain the copyright in your contributions. contributions submitted for inclusion use the same license. the [bitcoin core fork](BITCOIN.md#upstream-provenance-and-updates) retains its [MIT license](bitcoin/COPYING). identify the source and license of any third-party material you add and preserve applicable [notices](NOTICE).
 
 keep discussion constructive and technical. send security concerns through the [private reporting channel](SECURITY.md).
 

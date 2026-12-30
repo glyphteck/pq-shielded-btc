@@ -4,6 +4,8 @@
 
 the [stock payment experiment](README.md#replay-the-public-round) can use this daemon on isolated regtest. the [research node](research/README.md) starts from a separate pinned SHRINCSnet source with Hashstone. it has experimental proof rules and a distinct executable restricted to disconnected regtest. ordinary taproot payments do not receive those properties.
 
+for wallet work, start with the [offline payment](l1/WALLET.md#try-a-payment-offline) or [javascript example](l1/js/README.md#offline-use). the [wallet checks](CONTRIBUTING.md#ordinary-bitcoin-checks) run separately from the node build. [escrow](BOUNDARIES.md#l1-wallet-and-escrow) requires a REGTEST account host. keep evaluation disconnected and use disposable keys.
+
 ## build the node
 
 install the upstream prerequisites for [macos](bitcoin/doc/build-osx.md), [unix](bitcoin/doc/build-unix.md) or [windows](bitcoin/doc/build-windows.md). from the repository root, build the single-process daemon with the descriptor wallet, [external signer support](bitcoin/doc/external-signer.md) and command-line tools. the standard build below needs no proof system. add `-DWITH_ZMQ=ON` at configure time for [event notifications](bitcoin/doc/zmq.md) if libzmq is installed.
@@ -18,7 +20,7 @@ bitcoind -version
 
 `bitcoin node` runs the daemon, `bitcoin rpc` calls the rpc client and `bitcoin wallet` runs the offline wallet utility. `bitcoin-tx` manipulates transactions and `bitcoin-util` provides low-level utilities. use `cmake --install target/bitcoin --prefix "$PWD/target/bitcoin-install"` for a local install directory with the binaries, manuals and example profile. keep the external libraries required by your build installed.
 
-this profile installs the runtime tools and omits the upstream unit test executable. the [interoperability checks](#check-interoperability) still run. to work on core itself, configure with `-DBUILD_TESTS=ON` and build `test_bitcoin` as well before installing.
+this profile builds the runtime tools and omits the upstream unit test executable. run the [interoperability checks](#check-interoperability) explicitly. to work on core itself, configure with `-DBUILD_TESTS=ON` and build `test_bitcoin` as well before installing.
 
 the node builds directly from `bitcoin/` without a nested git repository, sdk or prover. the displayed version includes the core base and the enclosing project's tag or revision. a source archive uses the commit embedded by `git archive` when available and shows `-unk` when revision metadata is absent. the fork keeps the development build warning. the [upstream guides](bitcoin/doc/README.md) cover the gui, tests and other tools.
 
@@ -69,7 +71,7 @@ stop the example node with `target/bitcoin/bin/bitcoin-cli -regtest -datadir="$P
 
 ## check interoperability
 
-these explicit targets run on temporary disconnected chains. both select the daemon built above. no user wallet, existing node or payment credentials are needed.
+start with [the node build](#build-the-node). the manual node in [the connection example](#connect-a-node) can stay stopped. these explicit targets run on temporary disconnected chains. both select the daemon built above. no user wallet, existing node or payment credentials are needed.
 
 use the complete project checkout or source archive for these checks. the targets read sibling sdk and fixture files. generate [the node.js bindings](l1/README.md#javascript) before the l1 check. source archives omit `l1/pkg/`. the stock replay compiles the rust verifier on first use. it can take several minutes. both commands below limit parallel work.
 

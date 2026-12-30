@@ -1,6 +1,6 @@
 # bitcoin protocol comparisons
 
-these isolated studies have their own [cargo workspace](Cargo.toml). they are independent of the ordinary [wallet](../l1/README.md), [core node](../BITCOIN.md) and current [public round](../REPRODUCING.md). use disposable data and a trusted local executable for each experiment. never fund these addresses.
+these isolated studies have their own [cargo workspace](Cargo.toml). the comparison client depends on the [l1 library](../l1/README.md) and [regtest harness](../regtest/). ordinary wallet builds, [core](../BITCOIN.md) and the [stock round](../REPRODUCING.md) do not require these studies. use disposable data and a trusted local executable for each experiment. never fund these addresses.
 
 ## two classical controls on stock bitcoin
 
@@ -27,9 +27,11 @@ cargo run --release --locked --manifest-path experiments/Cargo.toml --example cl
 
 the [signet example](examples/signet.rs) reads a local development profile, complete binary blocks named by height and an independently supplied checkpoint. it checks header linkage, proof of work against the declared target, transaction and witness commitments and the upstream payment rules. a trusted bitcoin node must establish the correct branch and signet consensus. no keys or payment addresses are submitted.
 
+**the second command downloads public blocks.** for an offline check of the recorded transaction alone, use the [inclusion receipt](../INDEX.md#read-a-public-signet-transaction).
+
 ```sh
 cargo build --release --locked --manifest-path experiments/Cargo.toml --example signet
-python3 -B tests/signet_history.py
+python3 -B tests/signet_history.py --binary "${CARGO_TARGET_DIR:-experiments/target}/release/examples/signet"
 ```
 
 the [opt-in network test](../tests/signet_history.py) fetches four public signet blocks from mempool.space, starting at the [profile's activation](fixtures/signet-dev-3.json) and ending at height 335323. use `--source core` with an existing local signet node or `--socks5-port` with a local proxy for remote reads. the script pins the profile, block hashes and full block digests. it expects [77ph's public mint and transfer](https://github.com/77ph/shielded-bitcoin/tree/f35d6be559f6b3472553459113b7617c82079b4c#see-it-work) and requires a clean rejection after a block body changes. the [smaller offline sample](../INDEX.md#read-a-public-signet-transaction) checks only inclusion of the transfer.

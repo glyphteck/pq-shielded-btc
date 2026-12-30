@@ -12,7 +12,7 @@ for a quick comparison, use the [python reader](examples/budget.py) on the [publ
 python3 -IB examples/budget.py --round fixtures/regtest.json
 ```
 
-for full replay, put [bitcoin core](BITCOIN.md#build-the-node) on the path. these commands import the recording into a temporary disconnected node and check the existing proofs. no wallet data or proof generation is required.
+for full replay, use the [stock prerequisites](README.md#replay-the-public-round) and put [bitcoin core](BITCOIN.md#build-the-node) on the path. the shell redirection below replaces `receipt.json`. use a new filename to keep an earlier result. these commands import the recording into a temporary disconnected node and check the existing proofs. no wallet data or proof generation is required.
 
 ```sh
 cargo run --release --locked -- replay fixtures/regtest.json

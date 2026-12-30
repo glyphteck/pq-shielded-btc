@@ -1,5 +1,5 @@
-name: reproduce a round
-description: share a public fixture result or a difference from the receipt
+name: reproduce a result
+description: share an offline example, a public fixture result or a difference from the receipt
 body:
   - type: markdown
     attributes:
@@ -8,8 +8,12 @@ body:
   - type: dropdown
     id: round
     attributes:
-      label: which round did you run?
+      label: which example or check did you run?
       options:
+        - ordinary node build or disconnected interoperability
+        - l1 wallet offline example or sdk checks
+        - l1 regtest escrow checks
+        - standalone public history reader
         - stock core replay
         - public JSON receipt or independent block reader
         - public signet inclusion and checkpointed light client

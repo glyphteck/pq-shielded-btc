@@ -4,6 +4,10 @@ the [public replay](README.md#replay-the-public-round) checks a recorded round w
 
 start with the [public example arithmetic and wallet selection](CONTRIBUTING.md#local-checks). use existing signed blocks to test recovery, [change collection timing](BOUNDARIES.md#what-happens-after-withdrawal) or [compare fees](COMPARISON.md). only create a fresh round when the question needs new payment evidence.
 
+run from the repository root. see [local checks](CONTRIBUTING.md#local-checks) for the separate builds and [observations](#observations) for what each check establishes. use the [ordinary wallet guide](l1/README.md) for direct bitcoin transactions and the [reader guide](reader/README.md) to reconcile public histories in another application.
+
+[fee estimates](#check-fees-before-proving) · [single transfer](#verify-a-single-transfer) · [new round](#create-a-round) · [recovery](#recover-a-wallet-locally) · [compare receipts](#compare-a-receipt) · [independent reading](#read-the-blocks-independently) · [build inputs](#build-inputs)
+
 ## check fees before proving
 
 these commands use the [public stock plan](src/plan.rs) or the [local research plan](research/src/funded/plan.rs) to calculate the same fee budgets the wallets use. they compile the relevant rust client if needed. none starts a node, creates a key, builds a guest or generates a proof.
@@ -276,6 +280,8 @@ cargo run --release --locked -p glyphteck-delivery --example recovery
 the first command starts three loopback relays and groups of up to 128 local wallet clients. each client registers four destinations, sends one encrypted payment message to a different client and finds its own message by scanning every delivery. no bitcoin node or signing tools are needed. [what this measures](BOUNDARIES.md#what-the-transport-measures) explains why the client count cannot be read as an anonymity set. the second command exercises the [one-time decision store](BOUNDARIES.md#backup-requirements) across process exits and snapshot recovery.
 
 ## compare publication strategies
+
+put [stock `bitcoind`](BITCOIN.md#build-the-node) on your path for the rust comparison. the python counter works without it.
 
 ```sh
 cargo run --release --locked --example compare

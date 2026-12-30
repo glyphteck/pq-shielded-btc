@@ -10,11 +10,11 @@ from the repository root, put a trusted `bitcoind` on the path. the [included no
 cargo run --manifest-path reader/Cargo.toml --locked --release -p glyphteck-bitcoin-reader -- fixtures/regtest.json
 ```
 
-compare with [the receipt](../RECEIPT.md). to use the same reader in node, place the executable on a trusted path. these commands assume the default cargo target directory.
+compare with [the receipt](../RECEIPT.md). to use the same reader in node, place the executable on a trusted path. both the reader and `bitcoind` must be on the path for the node.js example. adjust the executable directory below if your cargo configuration overrides it.
 
 ```sh
 cargo build --manifest-path reader/Cargo.toml --locked --release -p glyphteck-bitcoin-reader
-export PATH="$PWD/reader/target/release:$PATH"
+export PATH="${CARGO_TARGET_DIR:-$PWD/reader/target}/release:$PATH"
 node --input-type=module -e '
   import { resolve } from "node:path";
   import { readBitcoinVault } from "./l1/js/node.js";
@@ -26,7 +26,7 @@ the node entry point accepts one absolute file path. it starts the stock verifie
 
 ## modified consensus experiment
 
-the distinct [research reader](research/src/main.rs) needs the [research build](../research/README.md) and its `glyphteck-proof-regtestd` on the path. it checks a different fixture with different node rules. use it only on disconnected regtest.
+the distinct [research reader](research/src/main.rs) needs the [research build](../research/README.md#run-the-optional-build). run `python3 research/run.py node` from the repository root and add the directory containing the printed `glyphteck-proof-regtestd` binary to your path. it checks a different fixture with different node rules. use it only on disconnected regtest.
 
 ```sh
 cargo run --manifest-path reader/Cargo.toml --locked --release -p glyphteck-research-reader -- research/fixtures/funded-regtest.json
