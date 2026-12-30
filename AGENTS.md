@@ -10,6 +10,7 @@ read [the overview](README.md) and [what each component verifies](BOUNDARIES.md)
 | --- | --- | --- |
 | ordinary bitcoin node | [fork and upstream delta](BITCOIN.md#upstream-provenance-and-updates), [local integration](bitcoin/contrib/glyphteck/) | [build and check the node](BITCOIN.md#build-the-node) |
 | l1 wallet, providers, inscriptions or escrow | [native wallet](l1/WALLET.md), [javascript hosts](l1/js/README.md), [escrow](BOUNDARIES.md#l1-wallet-and-escrow) | [offline payment](l1/examples/payment.rs), [wallet checks](CONTRIBUTING.md#ordinary-bitcoin-checks) |
+| local regtest invoices | [payer and payee](INVOICE.md), [role commands](src/channel/offline/stdio.rs), [offline review](l1/README.md#review-an-invoice-offline) | [compare writer and reader](reader/tests/invoice.rs), [role checks](INVOICE.md#check-the-two-roles) |
 | shielded payments on ordinary bitcoin | [cli](src/main.rs), [library](src/lib.rs), [code owners below](#choose-the-owner) | [read a public recording](RECEIPT.md#reproduce-the-receipt) |
 | verifying history in another application | [disconnected readers](reader/README.md), [checkpointed receipts](INDEX.md#verify-a-shielded-round-without-proving) | [public fixture](fixtures/regtest.json), [node.js report](l1/js/vault.js) |
 | modified consensus | [research runner](research/run.py), [rules](research/PROTOCOL.md) | [research replay](research/README.md#run-the-optional-build) |
@@ -22,6 +23,7 @@ the root cargo workspace covers the stock round, [delivery](delivery/src/lib.rs)
 | question | start here |
 | --- | --- |
 | where does an ordinary payment resume? | [review and journal](l1/src/bitcoin_journal.rs), [native wallet](l1/src/wallet.rs), [js actions](l1/js/actions.js), [reorg checks](BITCOIN.md#check-interoperability) |
+| how does an app select its savings wallet? | [explicit role and creation](l1/WALLET.md), [native wallet](l1/src/wallet.rs). the [public round reader](reader/README.md) has no personal wallet access. |
 | how is a single escrow deposit recovered? | [agreement](l1/src/bitcoin_escrow/agreement.rs), [funding](l1/src/bitcoin_escrow/funding.rs), [settlement](l1/src/bitcoin_escrow/settlement.rs), [chain observation](l1/src/bitcoin_escrow/observe.rs) |
 | what can a light client verify? | [index cli](src/index_cli.rs), [checkpoint](src/index.rs), [inclusion](src/inclusion.rs), [offline signet sample](INDEX.md#read-a-public-signet-transaction) |
 | what did bitcoin confirm? | [public replay](src/carrier.rs), [accounting](src/chain.rs), [index and receipts](INDEX.md), [receipt example](examples/receipt.rs) |

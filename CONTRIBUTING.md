@@ -23,7 +23,8 @@ run commands from the repository root. choose the smallest check for the compone
 | component | scope and entry point |
 | --- | --- |
 | [ordinary node](BITCOIN.md) | cmake under [bitcoin/](bitcoin/). [interoperability targets](BITCOIN.md#check-interoperability) use the built daemon and files from the enclosing repository |
-| [wallet sdk](l1/Cargo.toml) | `l1/` and its [effect driver](l1/effects/). [native, javascript and escrow checks](#ordinary-bitcoin-checks) |
+| [wallet sdk](l1/Cargo.toml) | `l1/`, its [effect driver](l1/effects/) and the [invoice format](l1/invoice/). [native, javascript and escrow checks](#ordinary-bitcoin-checks) |
+| [local invoices](INVOICE.md) | the [stock participant](src/channel/offline/stdio.rs) and [wallet review](l1/src/bitcoin_invoice.rs) share the format. check their [interoperability](reader/tests/invoice.rs) in the reader workspace and [role recovery](INVOICE.md#check-the-two-roles) at the root |
 | [stock round](Cargo.toml) | the default is the root package. [rust checks](#rust-checks) with `--workspace` also cover [delivery](delivery/) and [regtest](regtest/) |
 | [public readers](reader/Cargo.toml) | select [stock or research](reader/README.md) by package. the daemon must match the recording |
 | [modified node and programs](research/Cargo.toml) | [research build](research/README.md#run-the-optional-build) uses its own daemon, programs and fixtures |

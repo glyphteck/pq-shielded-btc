@@ -4,6 +4,8 @@ a wallet can ask for public blocks without sending an address, a viewing key or 
 
 [cli setup](#set-up-the-cli) · [offline signet sample](#read-a-public-signet-transaction) · [stock receipt](#verify-a-shielded-round-without-proving) · [verification limits](#what-a-light-client-verifies) · [local payout search](#find-a-payout-locally) · [network access](#download-signet-blocks)
 
+for a private payment request, start with [local invoice participants](INVOICE.md) or [inspect an invoice offline](l1/README.md#review-an-invoice-offline). keep private requests and role stores out of the public block index.
+
 ## set up the cli
 
 run these commands once from the repository root for the examples that use `"$btc"`. use a recent rust toolchain with cargo and a C compiler. keep the examples in the same shell. if a cargo configuration overrides the target directory, set `btc` to the actual release binary. use fresh output names under `target/`. the [writer](regtest/src/round.rs) never replaces an existing receipt.
