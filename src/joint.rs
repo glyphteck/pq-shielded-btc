@@ -22,7 +22,11 @@ use bitcoin::{
     consensus::{deserialize, serialize},
     transaction::Version,
 };
-use glyphteck_delivery::{local, mix::Mailbox, recovery::Store};
+use glyphteck_delivery::{
+    local::{self, packet, unpack},
+    mix::Mailbox,
+    recovery::Store,
+};
 use glyphteck_regtest::{
     Coin, RegtestNode,
     mempool::{Connected, Limits},
@@ -78,29 +82,6 @@ impl Collection {
 }
 
 pub(crate) type Frame = std::rc::Rc<[u8]>;
-
-/// A single length-delimited object inside a fixed-width relay message.
-pub(crate) fn packet<T: Serialize>(item: &T, width: usize) -> Result<Vec<u8>> {
-    let bytes = local::encode(item)?;
-    ensure!(bytes.len() + 4 <= width, "message exceeds relay frame");
-    let mut frame = Vec::with_capacity(width);
-    frame.extend(u32::try_from(bytes.len())?.to_le_bytes());
-    frame.extend(bytes);
-    frame.resize(width, 0);
-    Ok(frame)
-}
-
-pub(crate) fn unpack<T: DeserializeOwned>(bytes: impl AsRef<[u8]>) -> Result<T> {
-    let (n, rest) = bytes
-        .as_ref()
-        .split_first_chunk::<4>()
-        .context("missing frame length")?;
-    let (body, padding) = rest
-        .split_at_checked(u32::from_le_bytes(*n) as usize)
-        .context("short frame")?;
-    ensure!(padding.iter().all(|&b| b == 0), "unexpected relay padding");
-    local::decode(body)
-}
 
 /// Validate every wallet's instructions before funding or signing. The
 /// coordinator obtains shuffled invoices, never the private orders.

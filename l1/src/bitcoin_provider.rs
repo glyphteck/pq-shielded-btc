@@ -124,6 +124,40 @@ struct ObservedTransaction {
     coinbase: bool,
     output: Option<ObservedOutput>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FundingOutput {
+    pub vout: u32,
+    pub value: u64,
+}
+
+// One parse per source transaction, including when an address appears more
+// than once. The provider's unspent rows alone never establish ownership.
+pub(crate) fn funding_outputs(
+    wire: &[u8],
+    txid: &str,
+    script: &[u8],
+    outputs: &[FundingOutput],
+) -> Result<bool> {
+    require(
+        !script.is_empty() && (1..=10_000).contains(&outputs.len()),
+        "invalid bitcoin funding outputs",
+    )?;
+    let tx = bitcoin_wire::transaction(wire, false).map_err(Failure::new)?;
+    require(tx.txid() == txid, "bitcoin funding transaction mismatch")?;
+    let mut seen = std::collections::HashSet::with_capacity(outputs.len());
+    for output in outputs {
+        require(
+            output.value > 0
+                && seen.insert(output.vout)
+                && tx.outputs.get(output.vout as usize) == Some(&(output.value, script)),
+            "bitcoin funding output mismatch",
+        )?;
+    }
+    Ok(tx.coinbase)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PackageEntry {
@@ -249,6 +283,26 @@ pub fn run(cmd: Rule, a: &Value) -> Result<Value> {
             Ok(bitcoin_wire::header_hash(&wire)
                 .map_err(Failure::new)?
                 .into())
+        }
+        Rule::FundingOutputs => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Source<'a> {
+                hex: &'a str,
+                txid: &'a str,
+                script: &'a str,
+                outputs: Vec<FundingOutput>,
+            }
+            let source = object::<Source>(a)
+                .filter(|s| {
+                    s.script.len() <= 20_000 && !s.hex.bytes().any(|b| b.is_ascii_uppercase())
+                })
+                .ok_or_else(|| Failure::new("invalid bitcoin funding outputs"))?;
+            let wire =
+                crate::bitcoin_data::decode_hex(source.hex.as_bytes()).map_err(Failure::new)?;
+            let script =
+                crate::bitcoin_data::decode_hex(source.script.as_bytes()).map_err(Failure::new)?;
+            Ok(funding_outputs(&wire, source.txid, &script, &source.outputs)?.into())
         }
         Rule::WireTransaction => {
             let wire = bytes(

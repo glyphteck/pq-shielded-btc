@@ -98,7 +98,9 @@ a recipient that loses the last message can [recover the root](src/channel/fanou
 
 [collateralized exits](https://github.com/lichenbtc-org/licash/blob/main/docs/faq.md) add caps, dispute deadlines and a separate funding requirement. a fixed signed claim cannot follow an arbitrary private transfer by itself. the previous entitlement must be retired before a new holder can rely on the same underlying coin. see the [exit assumptions](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin).
 
-**research.** retain a single-holder withdrawal even when no batch forms. reconstruct the latest state and fee requirement, check the note is still unspent, prove the exact payout locally and monitor confirmation. if a competing state update confirms, rescan before rebuilding. never pay or credit twice. measure retries and the smallest independently recoverable balance under fee pressure. sustained competition for one state coin can delay inclusion indefinitely.
+**research.** the [rolling pool](research/PROTOCOL.md#spending-from-an-earlier-root) supports a direct transfer, a sealed private authorization redeemable against a later state, and an owner’s withdrawal of a chosen amount with private change. the recipient checks the fresh spend markers on the current branch. a local proof can be reused for attachment while its root remains in that history. a race still requires rebuilding the outer proof. sustained competition for one state coin can delay inclusion indefinitely.
+
+**measuring disclosure.** compare two [direct payments](research/tests/rounds/independent-direct.json) with [the same payments fully withdrawn](research/tests/rounds/independent-close.json). the public amounts in the first history can leave multiple possible splits. both histories disclose the pool balance. timing, known balances, the receipt control ID and later spends can identify a participant. a wallet choosing a smaller withdrawal has to cover another exit fee later.
 
 ## 5. what lean can check
 

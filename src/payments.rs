@@ -4,53 +4,52 @@ use crate::{
     Plan,
     chain::{Chain, Opening},
     clearing::{PaymentWindow, Transcript, claim},
-    joint::{Contribution, WALLET_PACKET, packet},
-    ledger::{Envelope, Ledger, Payout, SpendBody, hash_domain},
+    joint::{Contribution, WALLET_PACKET},
+    ledger::{Envelope, Ledger, Payout, RecordedNote, SpendBody, hash_domain},
     memo::{MAX_ATTACHMENT, MAX_CONTENT_TYPE, parse_public_key, public_key},
     plan::Terms,
     pqsb::{Key, Purpose},
     settlement::{Row, bind},
-    sha256_hash::{ASSET, InputNote, commitment},
+    sha256_hash::{ASSET, Digest, InputNote, commitment, nullifier},
     visibility::Schedule,
-    wallet::{Delivery, Inbox, Wallet, Withdrawals},
+    wallet::{Delivery, Inbox, IncomingView, Wallet, Withdrawals},
     witness::WitnessPlan,
 };
 use anyhow::{Context, Result, bail, ensure};
 use glyphteck_delivery::{
-    local::encode,
+    local::{encode, packet},
     recovery::{Backup, Store},
 };
+pub(crate) use glyphteck_invoice::Inbox as Invoice;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
+use zeroize::Zeroizing;
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Invoice {
-    pub owner: [u8; 32],
-    pub deposit_sats: u64,
-    encryption: Vec<u8>,
-}
-
-impl Invoice {
-    pub fn from_wallet(wallet: &Wallet, deposit_sats: u64) -> Self {
-        Self {
-            owner: wallet.owner(),
+impl Wallet {
+    pub(crate) fn payment_invoice(&self, deposit_sats: u64) -> Invoice {
+        Invoice {
+            owner: self.owner(),
             deposit_sats,
-            encryption: public_key(&wallet.cold_encap_key()),
+            encryption: public_key(&self.cold_encap_key()),
         }
     }
+}
 
-    fn delivery<'a>(
-        &self,
-        attachment: Option<&'a Attachment>,
-        size: crate::memo::NoteSize,
-    ) -> Result<Delivery<'a>> {
-        Ok(Delivery {
-            owner: self.owner,
-            ek: parse_public_key(&self.encryption)?,
-            size,
-            attachment: attachment.map(|a| (a.content_type.as_str(), a.payload.as_slice())),
-        })
-    }
+pub(crate) fn payment_with_change(invoice: &Invoice) -> Result<Delivery<'static>> {
+    delivery(invoice, None, crate::memo::NoteSize::PaymentChange)
+}
+
+fn delivery<'a>(
+    invoice: &Invoice,
+    attachment: Option<&'a Attachment>,
+    size: crate::memo::NoteSize,
+) -> Result<Delivery<'a>> {
+    Ok(Delivery {
+        owner: invoice.owner,
+        ek: parse_public_key(&invoice.encryption)?,
+        size,
+        attachment: attachment.map(|a| (a.content_type.as_str(), a.payload.as_slice())),
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -147,7 +146,7 @@ impl Instructions {
             }
             parse_public_key(&item.encryption)?;
         }
-        let own = Invoice::from_wallet(wallet, deposit);
+        let own = wallet.payment_invoice(deposit);
         let slot = invoices
             .iter()
             .position(|i| *i == own)
@@ -231,7 +230,7 @@ impl Instructions {
             .map(|order| {
                 let invoice = &book.invoices[book.plan.slot(&order.to)?];
                 Ok((
-                    invoice.delivery(order.attachment.as_ref(), book.plan.delivery)?,
+                    delivery(invoice, order.attachment.as_ref(), book.plan.delivery)?,
                     order.sats,
                 ))
             })
@@ -779,6 +778,50 @@ pub(crate) fn review_pending(
     })
 }
 
+// One restore follows a single append-only ledger from its verified opening.
+// Keep only live values and markers for this pass. Spend paths and attachments
+// are unnecessary when checking the exposure limit at each window.
+struct PendingNotes {
+    view: IncomingView,
+    key: Zeroizing<Digest>,
+    live: Vec<(Zeroizing<Digest>, Zeroizing<u64>)>,
+}
+
+impl PendingNotes {
+    fn new(wallet: &Wallet) -> Self {
+        Self {
+            view: wallet.incoming_view(),
+            key: Zeroizing::new(wallet.sk()),
+            live: Vec::new(),
+        }
+    }
+
+    fn check(&mut self, ledger: &Ledger, start: usize, limits: WalletLimits) -> Result<u64> {
+        ensure!(
+            ledger.notes().len() == ledger.tree().len() as usize,
+            "inconsistent note positions"
+        );
+        let added = ledger.notes().get(start..).context("missing note prefix")?;
+        let sats = self.advance(added, |nf| ledger.is_spent(nf))?;
+        limits.amount(sats)?;
+        Ok(sats)
+    }
+
+    fn advance(&mut self, added: &[RecordedNote], spent: impl Fn(&Digest) -> bool) -> Result<u64> {
+        for note in added {
+            if let Some(opening) = self.view.open(note) {
+                let marker = nullifier(&note.commitment, &self.key);
+                self.live
+                    .push((Zeroizing::new(marker), Zeroizing::new(opening.value)));
+            }
+        }
+        self.live.retain(|(marker, _)| !spent(marker));
+        self.live.iter().try_fold(0u64, |sum, (_, value)| {
+            sum.checked_add(**value).context("balance overflow")
+        })
+    }
+}
+
 fn restore_prefix(
     funding: &Funding,
     opening: Opening,
@@ -798,17 +841,16 @@ fn restore_prefix(
     let terms = funding.terms;
     bind(terms, &mut ledger, &funding.rows)?;
     funding.minimum_groups.opening(&ledger)?;
-    let wallet = Wallet::from_backup(seed)?;
-    let mut pending_sats = wallet.scan(&ledger)?.balance()?;
-    funding.limits.amount(pending_sats)?;
+    let mut notes = PendingNotes::new(&Wallet::from_backup(seed)?);
+    let mut pending_sats = notes.check(&ledger, 0, funding.limits)?;
     for (step, &width) in funding.widths[..through].iter().enumerate() {
         let raw = Window::next(&ledger, step)?.read(seed)?;
         let window = PaymentWindow::decode(&raw)?;
         ensure!(window.len() == width, "unexpected payment window");
         funding.minimum_groups.window(&window)?;
+        let start = ledger.notes().len();
         window.apply(&mut ledger, terms.settled())?;
-        pending_sats = wallet.scan(&ledger)?.balance()?;
-        funding.limits.amount(pending_sats)?;
+        pending_sats = notes.check(&ledger, start, funding.limits)?;
     }
     Ok(PendingBalance {
         windows: through,
@@ -879,10 +921,6 @@ pub(crate) fn recovered_payouts(
     wallet: &Wallet,
     seed: &Backup,
 ) -> Result<Vec<Payout>> {
-    ensure!(
-        wallet.scan(ledger)?.notes.is_empty(),
-        "unexpected balance after settlement"
-    );
     let closed = Closing::load(seed, ledger)?;
     let spends = closed.spends()?;
     let confirmed = transcript.withdrawals()?;

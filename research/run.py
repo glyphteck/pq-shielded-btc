@@ -184,23 +184,26 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("privacy", help="measure encrypted delivery across local wallet processes")
     commands.add_parser("quote", help="check the pool fee budget without proving").add_argument("plan", type=Path)
+    commands.add_parser("quote-independent", help="price independent payments and exits without proving").add_argument("plan", type=Path)
     commands.add_parser("scale", help="fund independent accounts and redeem on a restarted node").add_argument("plan", type=Path)
     commands.add_parser("node", help="build just the generic research node")
     commands.add_parser("addresses", help="check published BIP 360 examples with the bundled Core parser")
     commands.add_parser("vectors", help="check wallet outputs, both Rust libraries and the Hashstone C++ verifier")
     commands.add_parser("shrincsnet", help="check Hashstone and archived signet spends offline")
-    commands.add_parser("images", help="build both payment programs, verify their IDs against the wallet pins and print them")
-    create = commands.add_parser("create")
-    create.add_argument("plan", type=Path)
-    create.add_argument("blocks", type=Path)
-    for action in ("replay", "signatures", "check-signatures"):
-        commands.add_parser(action).add_argument("blocks", type=Path)
+    commands.add_parser("images", help="build all payment programs, verify their IDs against the wallet pins and print them")
+    for action in ("create", "independent"):
+        create = commands.add_parser(action)
+        create.add_argument("plan", type=Path)
+        create.add_argument("recording", type=Path)
+    for action in ("replay", "replay-independent", "signatures", "check-signatures"):
+        commands.add_parser(action).add_argument("recording", type=Path)
     args = parser.parse_args()
-    if args.action in ("quote", "create", "scale") and not args.plan.is_file():
+    if hasattr(args, "plan") and not args.plan.is_file():
         parser.error("provide a local plan file")
-    if args.action in ("replay", "check-signatures") and not args.blocks.is_file():
-        parser.error("replay requires a public block file")
-    if args.action in ("create", "signatures") and (args.blocks.exists() or not args.blocks.parent.is_dir()):
+    if args.action in ("replay", "replay-independent", "check-signatures") and not args.recording.is_file():
+        parser.error("replay requires a public recording")
+    if args.action in ("create", "independent", "signatures") and (
+            args.recording.exists() or not args.recording.parent.is_dir()):
         parser.error("choose an unused filename in an existing directory")
 
     TARGET.mkdir(parents=True, exist_ok=True)
@@ -210,22 +213,23 @@ def main():
     if args.action == "vectors":
         return vectors()
     env = {name: value for name, value in os.environ.items() if not name.startswith("RISC0_")}
-    if args.action in ("node", "create", "replay", "scale", "signatures", "check-signatures"):
+    if args.action in ("node", "create", "replay", "scale", "signatures", "check-signatures",
+                       "independent", "replay-independent"):
         binary = node()
         env["PATH"] = str(binary.parent) + os.pathsep + env["PATH"]
     if args.action == "node":
         return
-    if args.action in ("create", "images", "scale"):
+    if args.action in ("create", "images", "scale", "independent"):
         from tools import build_programs
         programs, prover = build_programs(TARGET, JOBS)
         env["GLYPHTECK_PROGRAMS"] = str(programs)
         env["GLYPHTECK_PROVER"] = str(prover)
     cargo("glyphteck-proof-research")
     command = [TARGET / "release/glyphteck-proof-research", args.action]
-    if args.action in ("quote", "create", "scale"):
+    if hasattr(args, "plan"):
         command.append(args.plan.resolve())
-    if args.action in ("create", "replay", "signatures", "check-signatures"):
-        command.append(args.blocks.resolve())
+    if hasattr(args, "recording"):
+        command.append(args.recording.resolve())
     subprocess.run(command, env=env, check=True)
 
 

@@ -17,6 +17,10 @@ required-features = ["guest"]
 name = "shielded-split"
 required-features = ["guest"]
 
+[[bin]]
+name = "shielded-rolling"
+required-features = ["guest"]
+
 [dependencies]
 borsh.workspace = true
 glyphteck-binding.workspace = true

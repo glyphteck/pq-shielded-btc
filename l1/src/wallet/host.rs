@@ -1,5 +1,7 @@
 //! The local signer and the plaintext manifest never enter a host callback.
-use super::{Failure, KeyRef, Result, Wallet};
+use super::{
+    io::Driver, Effect, Failure, Inspection, KeyRef, Network, Reply, Result, Session, Task,
+};
 use crate::{
     bitcoin_address,
     bitcoin_data::decode_hex,
@@ -68,17 +70,70 @@ fn sign(keys: &DirectKeys, method: &str, digest: &Value, reference: &Value) -> R
     Ok(hex(&sig).into())
 }
 
-impl Wallet<'_> {
-    pub(super) fn command<T: DeserializeOwned>(
-        &mut self,
-        command: Command,
-        input: Value,
-    ) -> Result<T> {
-        decode(self.drive(command, input)?)
+impl Session {
+    /// Check all stored wallets and both chains. This may establish a first
+    /// provider binding but never spends, cancels, or changes an operation.
+    pub fn inspect_for_deletion(&self) -> Task<Inspection> {
+        self.command(Command::InspectForDeletion, json!({}))
     }
 
-    fn drive(&mut self, command: Command, mut input: Value) -> Result<Value> {
-        input["uid"] = self.namespace.into();
+    /// Call only after the user has approved final account deletion. First
+    /// fence writers at the reviewed revision, then prove the same inventory
+    /// under that lease. A dispatched lease survives a lost server response.
+    pub fn retire(&self, reviewed: Inspection) -> Task<()> {
+        let session = self.clone();
+        Task::new(move |io| async move {
+            if reviewed.has_funds {
+                return Err(Failure::coded("bitcoin/nonempty", "bitcoin funds remain"));
+            }
+            let driver = Driver { session, io };
+            let acquired = driver
+                .drive(
+                    Command::PrepareRetirement,
+                    json!({"expectedRevision": reviewed.revision}),
+                )
+                .await?;
+            let lease = json!({"retirement": acquired["retirement"]});
+            let checked = driver
+                .drive(Command::InspectForDeletion, lease.clone())
+                .await
+                .and_then(decode::<Inspection>);
+            if checked.as_ref().ok() != Some(&reviewed) {
+                if acquired["created"] == true && acquired["retirement"]["phase"] == "preparing" {
+                    driver.drive(Command::ReleaseRetirement, lease).await?;
+                }
+                return Err(checked.err().unwrap_or_else(|| {
+                    Failure::coded("bitcoin/changed", "review bitcoin inventory again")
+                }));
+            }
+            driver
+                .drive(Command::MarkRetirementDispatched, lease)
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn command<T: DeserializeOwned + 'static>(
+        &self,
+        command: Command,
+        input: Value,
+    ) -> Task<T> {
+        let session = self.clone();
+        Task::new(move |io| async move {
+            let driver = Driver { session, io };
+            decode(driver.drive(command, input).await?)
+        })
+    }
+}
+
+impl Driver {
+    pub(super) async fn drive(&self, command: Command, mut input: Value) -> Result<Value> {
+        input["uid"] = self.session.namespace.as_str().into();
+        let scope = input
+            .get("walletId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut network = self.session.network;
         let mut machine = Machine::start(command, input);
         let mut keys = None;
         let mut broadcast_error = None;
@@ -96,7 +151,7 @@ impl Wallet<'_> {
             if command == Command::OrdinalCoverage {
                 // An unavailable index observation makes membership unknown.
                 // The journal alone decides whether that permits the operation.
-                reply = Some(match self.observe(method, &args) {
+                reply = Some(match self.observe(method, &args).await {
                     Ok(v) if method == "transactionStatus" => json!({"value": v}),
                     Ok(v) => v,
                     Err(_) => Value::Null,
@@ -105,9 +160,9 @@ impl Wallet<'_> {
             }
             let signer = || keys.as_ref().ok_or_else(invalid);
             let value = match (method, args.as_mut_slice()) {
-                ("read", []) => self.persist(&machine, method, Value::Null)?,
+                ("read", []) => self.persist(&machine, method, Value::Null).await?,
                 ("update" | "putDocument" | "readDocument" | "putHex" | "blobHex", [arg]) => {
-                    self.persist(&machine, method, arg.take())?
+                    self.persist(&machine, method, arg.take()).await?
                 }
                 ("now", []) => now()?.into(),
                 ("escrowChat" | "signEscrowProof" | "verifyEscrowProof", _) => {
@@ -121,21 +176,39 @@ impl Wallet<'_> {
                     random(&mut seed)?;
                     hex(&seed).into()
                 }
-                ("useChain", [network]) if network.as_str() == Some(self.network) => Value::Null,
+                ("useChain", [requested]) if command == Command::InspectForDeletion => {
+                    let selected = match requested.as_str() {
+                        Some("MAINNET") => ("MAINNET", Network::Bitcoin),
+                        Some("REGTEST") => ("REGTEST", Network::Regtest),
+                        _ => return Err(invalid()),
+                    };
+                    if keys.is_some()
+                        || !matches!(
+                            self.io.call(Effect::Select(selected.1)).await?,
+                            Reply::Selected
+                        )
+                    {
+                        return Err(invalid());
+                    }
+                    network = selected.0;
+                    Value::Null
+                }
+                ("useChain", [requested]) if requested.as_str() == Some(network) => Value::Null,
                 ("useChain", _) => {
                     return Err(Failure::coded(
                         "bitcoin/network",
                         "wrong bitcoin wallet network",
                     ))
                 }
-                ("openKeys", [entropy, network]) if network.as_str() == Some(self.network) => {
+                ("identity", []) => self.identity(network).await?,
+                ("openKeys", [entropy, requested]) if requested.as_str() == Some(network) => {
                     let Value::String(encoded) = entropy.take() else {
                         return Err(invalid());
                     };
                     let seed =
                         decode_hex(Zeroizing::new(encoded).as_bytes()).map_err(Failure::new)?;
                     let opened =
-                        DirectKeys::from_entropy(&seed, self.network, &self.store.application)
+                        DirectKeys::from_entropy(&seed, network, &self.session.store.application)
                             .ok_or_else(invalid)?;
                     let pk = public_key(&opened, KeyRef::default())?;
                     keys = Some(opened);
@@ -145,27 +218,30 @@ impl Wallet<'_> {
                     keys = None;
                     Value::Null
                 }
-                ("address", [key]) => address(signer()?, self.network, key)?,
+                ("address", [key]) => address(signer()?, network, key)?,
                 ("addressSummaries", [refs]) => {
                     let mut rows = Vec::new();
                     for key in refs.as_array().ok_or_else(invalid)? {
-                        let derived = address(signer()?, self.network, key)?;
-                        let usage = self.summary(text(&derived["address"])?)?;
+                        let derived = address(signer()?, network, key)?;
+                        let usage = self.summary(text(&derived["address"])?).await?;
                         rows.push(json!({"derived": derived, "usage": usage}));
                     }
                     rows.into()
                 }
-                ("classifyOutputs", [outputs]) => self.drive(
-                    Command::OrdinalCoverage,
-                    json!({"configured": true, "outputs": outputs.take()}),
-                )?,
+                ("classifyOutputs", [outputs]) => {
+                    Box::pin(self.drive(
+                        Command::OrdinalCoverage,
+                        json!({"configured": true, "outputs": outputs.take()}),
+                    ))
+                    .await?
+                }
                 ("publicKey", [id]) => {
                     hex(&signer()?.reveal_pk(text(id)?).ok_or_else(invalid)?).into()
                 }
                 ("signPayment" | "signReveal", [digest, key]) => {
                     sign(signer()?, method, digest, key)?
                 }
-                ("broadcastAttempt", [wire]) => match self.relay(wire) {
+                ("broadcastAttempt", [wire]) => match self.relay(wire).await {
                     Ok(reply) => reply,
                     Err(e) => {
                         // Give the journal a chance to authenticate a lost reply.
@@ -176,12 +252,21 @@ impl Wallet<'_> {
                 ("throwBroadcastError", []) => {
                     return Err(broadcast_error.take().ok_or_else(invalid)?)
                 }
-                ("resume", [id]) => self.drive(Command::Resume, json!({"operationId": id}))?,
+                ("resume", [id]) => {
+                    Box::pin(
+                        self.drive(
+                            Command::Resume,
+                            self.session
+                                .scoped(json!({"operationId": id}), scope.as_deref()),
+                        ),
+                    )
+                    .await?
+                }
                 ("yieldWork", []) => {
                     std::thread::yield_now();
                     Value::Null
                 }
-                _ => self.observe(method, &args)?,
+                _ => self.observe(method, &args).await?,
             };
             reply = Some(value);
         }

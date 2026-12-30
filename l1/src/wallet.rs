@@ -1,19 +1,21 @@
-//! Native direct bitcoin wallet. Network and persistence live behind two
-//! synchronous host traits. Run calls on a worker if your provider blocks.
-//! All approvals, reservations, signing and recovery go through the shared
-//! command machine. See `examples/payment.rs` for a disconnected round.
+//! Native direct bitcoin wallet. Each Session command suspends only for
+//! versioned ciphertext or public provider observations. Wallet resolves
+//! the same requests synchronously with Storage and Chain.
 mod chain;
+pub mod esplora;
 mod host;
+mod io;
 mod storage;
 
 pub use crate::bitcoin_inventory::State;
 pub use crate::bitcoin_read::{Failure, Result};
 pub use crate::bitcoin_types::{Classification, Inscription, KeyRef, Outpoint};
 pub use chain::{Activity, Chain, Checkpoint, Coin, Output, Spend, Status};
-pub use storage::{Record, Storage, Write};
+pub use io::{Effect, Reply, Task, Wallet};
+pub use storage::{Record, Reference, Storage, Write};
 
 use crate::{bitcoin_store::Store, bitcoin_transaction::hex, bitcoin_types::Command};
-use bitcoin::Network;
+pub use bitcoin::Network;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::rc::Rc;
@@ -66,6 +68,13 @@ pub struct Balance {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Inventory {
+    pub balance: Balance,
+    pub utxos: Vec<Utxo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Inscriptions {
     pub items: Vec<LocatedInscription>,
     pub complete: bool,
@@ -109,7 +118,7 @@ pub struct Utxo {
 /// transfer, these are fee inputs and must exclude the inscription itself.
 pub struct Funding<'a> {
     pub outpoints: &'a [Outpoint],
-    pub sats_per_vbyte: u64,
+    pub sats_per_vbyte: f64,
     pub max_fee_sats: u64,
 }
 
@@ -161,6 +170,7 @@ pub struct Terms {
     pub wallet_id: String,
     pub network: String,
     pub expires_at: u64,
+    pub fee_rate: f64,
     pub destination: String,
     pub amount_sats: u64,
     pub fee_sats: u64,
@@ -234,26 +244,43 @@ pub struct Operation {
     pub conflict_proof: Option<ConflictProof>,
 }
 
-pub struct Wallet<'a> {
-    namespace: &'a str,
-    network: &'static str,
-    store: Rc<Store>,
-    storage: &'a mut dyn Storage,
-    chain: &'a mut dyn Chain,
+/// An authenticated view of the entire account, including both networks.
+/// Only an empty, settled, unchanged view can be retired.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inspection {
+    pub has_funds: bool,
+    pub revision: u64,
+    wallets: Vec<RetirementWallet>,
 }
 
-impl<'a> Wallet<'a> {
-    /// Keep the application label and local namespace stable across restarts.
-    /// Use DEFAULT_APPLICATION for the standalone SDK.
-    /// Recovering a wallet requires both of these AND the encrypted storage.
-    /// No account, remote service or provider call is needed to open a handle.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetirementWallet {
+    id: String,
+    network: String,
+    #[serde(rename = "walletPK")]
+    wallet_pk: String,
+    balance_sats: String,
+}
+
+/// A single open account and network. The store's observed revision is shared
+/// by all tasks. Serialize tasks for this account and drop them on retirement.
+#[derive(Clone)]
+pub struct Session {
+    namespace: String,
+    network: &'static str,
+    store: Rc<Store>,
+}
+
+impl Session {
+    /// Keep the application label and namespace stable across restarts.
+    /// Opening the session derives storage keys and performs no I/O.
     pub fn open(
         master: &[u8; 32],
         application: &str,
-        namespace: &'a str,
+        namespace: &str,
         network: Network,
-        storage: &'a mut dyn Storage,
-        chain: &'a mut dyn Chain,
     ) -> Result<Self> {
         let network = match network {
             Network::Bitcoin => "MAINNET",
@@ -261,23 +288,34 @@ impl<'a> Wallet<'a> {
             _ => return Err(Failure::new("unsupported bitcoin wallet network")),
         };
         Ok(Self {
-            namespace,
+            namespace: namespace.to_owned(),
             network,
             store: Store::new(master, namespace, 1 << 20, application)?,
-            storage,
-            chain,
         })
     }
 
-    pub fn create(&mut self, name: &str) -> Result<WalletInfo> {
+    /// Look up the explicitly designated savings wallet. Creation is part of
+    /// the same conditional manifest update that assigns the role.
+    pub fn savings_wallet(&self, create: bool) -> Task<Option<WalletInfo>> {
+        self.command(Command::SavingsWallet, json!({"create": create}))
+    }
+
+    pub fn inventory(&self, wallet_id: &str) -> Task<Inventory> {
+        self.command(
+            Command::Inventory,
+            json!({"walletId": wallet_id, "network": self.network}),
+        )
+    }
+
+    pub fn create(&self, name: &str) -> Task<WalletInfo> {
         self.command(Command::CreateWallet, json!({"name": name}))
     }
 
-    pub fn wallets(&mut self) -> Result<Vec<WalletInfo>> {
+    pub fn wallets(&self) -> Task<Vec<WalletInfo>> {
         self.command(Command::Wallets, json!({}))
     }
 
-    pub fn rename(&mut self, wallet_id: &str, name: &str) -> Result<WalletInfo> {
+    pub fn rename(&self, wallet_id: &str, name: &str) -> Task<WalletInfo> {
         self.command(
             Command::RenameWallet,
             json!({"walletId": wallet_id, "name":name}),
@@ -285,7 +323,7 @@ impl<'a> Wallet<'a> {
     }
 
     /// Only indexed, mature, unreserved ordinary outputs count as available.
-    pub fn balance(&mut self, wallet_id: &str) -> Result<Balance> {
+    pub fn balance(&self, wallet_id: &str) -> Task<Balance> {
         self.command(
             Command::Balance,
             json!({"walletId": wallet_id, "network": self.network}),
@@ -293,7 +331,7 @@ impl<'a> Wallet<'a> {
     }
 
     /// A partial index is explicit, even when the returned list is empty.
-    pub fn inscriptions(&mut self, wallet_id: &str) -> Result<Inscriptions> {
+    pub fn inscriptions(&self, wallet_id: &str) -> Task<Inscriptions> {
         self.command(
             Command::Inscriptions,
             json!({"walletId": wallet_id, "network": self.network}),
@@ -301,14 +339,14 @@ impl<'a> Wallet<'a> {
     }
 
     /// Reserve a fresh receive index before returning the address.
-    pub fn address(&mut self, wallet_id: &str) -> Result<ReceiveAddress> {
+    pub fn address(&self, wallet_id: &str) -> Task<ReceiveAddress> {
         self.command(
             Command::Address,
             json!({"walletId": wallet_id, "network": self.network}),
         )
     }
 
-    pub fn utxos(&mut self, wallet_id: &str) -> Result<Vec<Utxo>> {
+    pub fn utxos(&self, wallet_id: &str) -> Task<Vec<Utxo>> {
         self.command(
             Command::Utxos,
             json!({"walletId": wallet_id, "network": self.network}),
@@ -316,12 +354,12 @@ impl<'a> Wallet<'a> {
     }
 
     fn prepare(
-        &mut self,
+        &self,
         command: Command,
         wallet_id: &str,
         funding: Funding<'_>,
         mut request: Value,
-    ) -> Result<Review> {
+    ) -> Task<Review> {
         let sources = if command == Command::PrepareInscriptionTransfer {
             "feeOutpoints"
         } else {
@@ -334,47 +372,61 @@ impl<'a> Wallet<'a> {
             .collect::<Vec<_>>());
         request["walletId"] = wallet_id.into();
         request["network"] = self.network.into();
-        request["feeRate"] = funding.sats_per_vbyte.into();
+        let rate = funding.sats_per_vbyte;
+        // Match the wire used by JavaScript for integer and fractional rates.
+        request["feeRate"] =
+            if rate.fract() == 0.0 && rate >= 0.0 && rate <= 9_007_199_254_740_991.0 {
+                (rate as u64).into()
+            } else {
+                rate.into()
+            };
         request["maxFeeSats"] = funding.max_fee_sats.into();
         self.command(command, json!({"request": request}))
     }
 
+    /// Use one fresh reference per draft. If preparation is interrupted,
+    /// look up that reference in the scoped journal before resubmitting it.
     pub fn prepare_payment(
-        &mut self,
+        &self,
         wallet_id: &str,
+        operation_id: [u8; 16],
         funding: Funding<'_>,
         destination: &str,
         amount_sats: u64,
-    ) -> Result<Review> {
+    ) -> Task<Review> {
         self.prepare(
             Command::PreparePayment,
             wallet_id,
             funding,
-            json!({"destination": destination, "amountSats": amount_sats}),
+            json!({
+                "operationId": hex(&operation_id),
+                "destination": destination,
+                "amountSats": amount_sats
+            }),
         )
     }
 
     pub fn prepare_publication(
-        &mut self,
+        &self,
         wallet_id: &str,
         funding: Funding<'_>,
         recipient: &str,
         data: &[u8],
         content_type: &str,
         postage_sats: u64,
-    ) -> Result<Review> {
+    ) -> Result<Task<Review>> {
         crate::bitcoin_inventory::rule("payloadSize", json!(data.len()))?;
-        self.prepare(Command::PreparePublication, wallet_id, funding,
-            json!({"recipientAddress": recipient, "dataHex": hex(data), "contentType": content_type, "postageSats": postage_sats}))
+        Ok(self.prepare(Command::PreparePublication, wallet_id, funding,
+            json!({"recipientAddress": recipient, "dataHex": hex(data), "contentType": content_type, "postageSats": postage_sats})))
     }
 
     pub fn prepare_transfer(
-        &mut self,
+        &self,
         wallet_id: &str,
         funding: Funding<'_>,
         inscription_id: &str,
         destination: &str,
-    ) -> Result<Review> {
+    ) -> Task<Review> {
         self.prepare(
             Command::PrepareInscriptionTransfer,
             wallet_id,
@@ -385,39 +437,66 @@ impl<'a> Wallet<'a> {
 
     /// Supply only a review that the owner has approved. After an interrupted
     /// submission inspect the operation by ID before taking further action.
-    pub fn send(&mut self, approved: &Review) -> Result<Operation> {
+    pub fn send(&self, approved: &Review, wallet_id: Option<&str>) -> Result<Task<Operation>> {
         let command = match &approved.terms.asset {
             Asset::Payment => Command::SendPayment,
-            Asset::EscrowFunding => return Err(Failure::coded(
-                "bitcoin/escrow",
-                "fund the reviewed escrow from its authenticated chat wallet",
-            )),
+            Asset::EscrowFunding => {
+                return Err(Failure::coded(
+                    "bitcoin/escrow",
+                    "fund the reviewed escrow from its authenticated chat wallet",
+                ))
+            }
             Asset::Publication { .. } => Command::Publish,
             Asset::Transfer { .. } => Command::SendInscriptionTransfer,
         };
-        self.command(command, json!({"review": approved}))
+        Ok(self.command(command, self.scoped(json!({"review": approved}), wallet_id)))
     }
 
-    pub fn operations(&mut self) -> Result<Vec<Operation>> {
-        self.command(Command::Operations, json!({"network": self.network}))
+    fn scoped(&self, mut request: Value, wallet_id: Option<&str>) -> Value {
+        request["network"] = self.network.into();
+        if let Some(id) = wallet_id {
+            request["walletId"] = id.into();
+        }
+        request
     }
 
-    pub fn operation(&mut self, id: &str) -> Result<Operation> {
+    pub fn operations(&self, wallet_id: Option<&str>) -> Task<Vec<Operation>> {
+        let session = self.clone();
+        let wallet_id = wallet_id.map(str::to_owned);
+        Task::new(move |io| async move {
+            if wallet_id.as_ref().is_some_and(|id| id.trim().is_empty()) {
+                return Err(Failure::coded("bitcoin/wallet", "payment wallet required"));
+            }
+            let request = session.scoped(json!({}), wallet_id.as_deref());
+            let driver = io::Driver { session, io };
+            let rows = driver.drive(Command::Operations, request).await?;
+            let mut operations: Vec<Operation> = host::decode(rows)?;
+            if wallet_id.is_some() {
+                operations.retain(|op| matches!(op.review.terms().asset, Asset::Payment));
+            }
+            Ok(operations)
+        })
+    }
+
+    pub fn operation(&self, id: &str, wallet_id: Option<&str>) -> Task<Operation> {
         self.command(
             Command::Operation,
-            json!({"operationId": id, "network": self.network}),
+            self.scoped(json!({"operationId": id}), wallet_id),
         )
     }
 
-    pub fn cancel(&mut self, id: &str) -> Result<Operation> {
+    pub fn cancel(&self, id: &str, wallet_id: Option<&str>) -> Task<Operation> {
         self.command(
             Command::CancelOperation,
-            json!({"operationId": id, "network": self.network}),
+            self.scoped(json!({"operationId": id}), wallet_id),
         )
     }
 
     /// Reconcile or relay the original signed bytes. Never authorizes a new spend.
-    pub fn resume(&mut self, id: &str) -> Result<Operation> {
-        self.command(Command::Resume, json!({"operationId": id}))
+    pub fn resume(&self, id: &str, wallet_id: Option<&str>) -> Task<Operation> {
+        self.command(
+            Command::Resume,
+            self.scoped(json!({"operationId": id}), wallet_id),
+        )
     }
 }

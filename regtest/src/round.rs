@@ -3,7 +3,7 @@ use glyphteck_delivery::recovery::Store;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fs::File, io::Read, path::Path};
 
-const LIMIT: u64 = 16 * 1024 * 1024;
+pub const LIMIT: u64 = 16 * 1024 * 1024;
 
 /// Atomically publish a bounded public file without replacing an existing one.
 pub fn save(path: &Path, bundle: &impl Serialize) -> Result<()> {
@@ -42,7 +42,7 @@ pub fn create<T: Serialize>(
     profile: &str,
     path: &Path,
     generate: impl FnOnce(&Store) -> Result<T>,
-    replay: fn(&T) -> Result<()>,
+    replay: impl FnOnce(&T) -> Result<()>,
 ) -> Result<()> {
     ensure!(!path.try_exists()?, "choose a new output file");
     Store::run(profile, path, |store| {

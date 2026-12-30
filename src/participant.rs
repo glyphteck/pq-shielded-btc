@@ -8,9 +8,9 @@ use crate::{
         Authorization, Distribution, Evidence, PendingSettlement, Review, Share, recover_settlement,
     },
     index::FundingProof,
-    joint::{Collection, Frame, INVOICE_PACKET, covered, packet, take_frame},
+    joint::{Collection, Frame, INVOICE_PACKET, covered, take_frame},
     ledger::{Envelope, Payout},
-    payments::{Directory, Instructions, Invoice, Payments, recover},
+    payments::{Directory, Instructions, Payments, recover},
     pqsb::{Destination, Key as LocalKey, KeyBackup, Purpose, destination},
     settlement::{Publication, Row, deposit, distribution, read_publication, sweep},
     wallet::Wallet,
@@ -19,7 +19,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bitcoin::{ScriptBuf, Transaction, Wtxid, hashes::Hash as _};
 use glyphteck_delivery::{
-    local::{self, Session, encode},
+    local::{self, Session, encode, packet},
     mix,
     recovery::{Backup, Reservation, Store},
 };
@@ -88,6 +88,8 @@ enum Request {
     RetainSettlement(Transaction),
     RelaySettlement(Vec<String>),
     Redeem(Vec<String>),
+    Offline(crate::channel::Task),
+    Inbox(crate::inbox::Task),
 }
 /// Public handle to one private wallet. Clones share the same use record.
 #[derive(Clone)]
@@ -148,6 +150,12 @@ impl Agent {
     }
     fn ask<T: DeserializeOwned>(&self, request: Request) -> Result<T> {
         self.0.borrow_mut().ask(&request)
+    }
+    pub(crate) fn offline<T: DeserializeOwned>(&self, task: crate::channel::Task) -> Result<T> {
+        self.ask(Request::Offline(task))
+    }
+    pub(crate) fn inbox<T: DeserializeOwned>(&self, task: crate::inbox::Task) -> Result<T> {
+        self.ask(Request::Inbox(task))
     }
     pub fn reclaim(
         &self,
@@ -515,6 +523,8 @@ impl Owner {
 
     fn handle(&mut self, request: Request) -> Result<Vec<u8>> {
         match request {
+            Request::Offline(task) => task.execute(&self.store, &self.seed),
+            Request::Inbox(task) => task.execute(&self.store, &self.seed),
             Request::Reserve => {
                 self.reservation = Some(self.store.reserve()?);
                 encode(&())
@@ -666,7 +676,7 @@ impl Owner {
                 encode(&self.outbox.hold(tx)?)
             }
             Request::Register(address, deposit) => {
-                let invoice = Invoice::from_wallet(&self.wallet()?, deposit);
+                let invoice = self.wallet()?.payment_invoice(deposit);
                 mix::submit(&address, &packet(&invoice, INVOICE_PACKET)?)?;
                 encode(&())
             }
@@ -854,6 +864,12 @@ impl Owner {
     }
 }
 
+pub(crate) fn wallet_seed(store: &Store) -> Result<Backup> {
+    store.record("seed", || {
+        Ok(Zeroizing::new(Wallet::new().backup().to_vec()))
+    })
+}
+
 pub fn dispatch() -> Result<bool> {
     if env::args_os()
         .skip(1)
@@ -864,9 +880,7 @@ pub fn dispatch() -> Result<bool> {
     let store = Store::current_participant()?;
     let mut owner = Owner {
         reservation: None,
-        seed: store.record("seed", || {
-            Ok(Zeroizing::new(Wallet::new().backup().to_vec()))
-        })?,
+        seed: wallet_seed(&store)?,
         store,
         outbox: Outbox::default(),
         pending: vec![],

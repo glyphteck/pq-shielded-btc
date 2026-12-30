@@ -33,7 +33,7 @@ fn example(path: &Path) -> Result<Selected> {
         invoices: wallets
             .iter()
             .zip(&plan.wallets)
-            .map(|(wallet, role)| Invoice::from_wallet(wallet, role.deposit_sats))
+            .map(|(wallet, role)| wallet.payment_invoice(role.deposit_sats))
             .collect(),
         plan,
     };

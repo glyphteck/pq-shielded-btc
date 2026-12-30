@@ -1144,6 +1144,7 @@ dependencies = [
  "form_urlencoded",
  "getrandom 0.2.17",
  "glyphteck-effects",
+ "glyphteck-invoice",
  "hkdf",
  "js-sys",
  "k256",
@@ -1212,6 +1213,17 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "glyphteck-invoice"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "ml-kem",
+ "postcard",
+ "serde",
+ "sha2 0.10.9",
 ]
 
 [[package]]

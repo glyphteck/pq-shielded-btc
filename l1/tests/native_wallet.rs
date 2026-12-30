@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "native_wallet/esplora.rs"]
+mod esplora;
 #[path = "../examples/offline/mod.rs"]
 mod offline;
 
@@ -59,16 +61,64 @@ impl Fixture {
 
     fn prepare(&mut self) -> Result<Review> {
         let mut wallet = open(&mut self.storage, &mut self.chain)?;
-        wallet.prepare_payment(&self.id, funding(&self.point), &self.destination, 10_000)
+        wallet.prepare_payment(
+            &self.id,
+            [0x34; 16],
+            funding(&self.point),
+            &self.destination,
+            10_000,
+        )
     }
 }
 
 fn funding(point: &Outpoint) -> Funding<'_> {
     Funding {
         outpoints: std::slice::from_ref(point),
-        sats_per_vbyte: 2,
+        sats_per_vbyte: 2.0,
         max_fee_sats: 2_000,
     }
+}
+
+#[test]
+fn repeated_payment_reference_cannot_replace_or_reopen_a_reservation() -> Result<()> {
+    let mut f = Fixture::funded()?;
+    let review = f.prepare()?;
+    let id = &review.terms().operation_id;
+    assert_eq!(id, &"34".repeat(16));
+    let mut wallet = open(&mut f.storage, &mut f.chain)?;
+    for amount in [10_000, 9_999] {
+        let result = wallet.prepare_payment(
+            &f.id,
+            [0x34; 16],
+            funding(&f.point),
+            &f.destination,
+            amount,
+        );
+        assert_eq!(result.err().unwrap().code(), Some("bitcoin/operation"));
+    }
+    assert_eq!(wallet.operations()?.len(), 1);
+    assert_eq!(wallet.operation(id)?.review.terms().amount_sats, 10_000);
+    assert_eq!(wallet.cancel(id)?.state, State::Cancelled);
+    let reused = wallet.prepare_payment(
+        &f.id,
+        [0x34; 16],
+        funding(&f.point),
+        &f.destination,
+        10_000,
+    );
+    assert_eq!(reused.err().unwrap().code(), Some("bitcoin/operation"));
+    let next = wallet.prepare_payment(
+        &f.id,
+        [0x35; 16],
+        funding(&f.point),
+        &f.destination,
+        10_000,
+    )?;
+    assert_ne!(&next.terms().operation_id, id);
+    assert_eq!(wallet.operations()?.len(), 2);
+    drop(wallet);
+    assert!(f.chain.attempts.is_empty());
+    Ok(())
 }
 
 #[test]

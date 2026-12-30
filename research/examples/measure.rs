@@ -18,7 +18,7 @@ fn main() -> Result<()> {
     let transcript: Round = round::read(Path::new(&path))?;
     let mut coins = BTreeMap::<OutPoint, TxOut>::new();
     let mut frames = Vec::new();
-    println!("height inputs weight vbytes seal_bytes journal_bytes journal_sha256");
+    println!("height inputs weight vbytes seal_bytes journal_bytes journal_sha256 control_id");
     for (i, raw) in transcript.blocks().iter().enumerate() {
         let block: Block = deserialize(&hex::decode(raw)?)?;
         for mut tx in block.txdata {
@@ -62,13 +62,19 @@ fn main() -> Result<()> {
                             == 1
                     );
                     let journal = ctx.journal();
+                    // A succinct proof still carries a public control ID.
+                    // Report it so readers can compare join and resolve
+                    // even when both proofs occupy the same space.
+                    let receipt = glyphteck_verifier::recursive(ctx.image, &journal, &witness[3])
+                        .context("invalid proof receipt")?;
                     println!(
-                        "{} {} {weight} {vbytes} {} {} {}",
+                        "{} {} {weight} {vbytes} {} {} {} {}",
                         i + 1,
                         spent.len(),
                         witness[3].len(),
                         journal.len(),
-                        sha256::Hash::hash(&journal)
+                        sha256::Hash::hash(&journal),
+                        hex::encode(receipt.control_id.as_bytes())
                     );
                     let mut frame = serialize(&tx);
                     spent.consensus_encode(&mut frame)?;

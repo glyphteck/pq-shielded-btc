@@ -8,8 +8,8 @@ use bitcoin::{
     TxOut, Txid,
 };
 use glyphteck_bitcoin::wallet::{
-    Activity, Chain, Checkpoint, Coin, Failure, Output, ReceiveAddress, Record, Result, Spend,
-    Status, Storage, Write,
+    Activity, Chain, Checkpoint, Coin, Failure, Output, ReceiveAddress, Record, Reference, Result,
+    Spend, Status, Storage, Write,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -21,14 +21,20 @@ pub struct Memory {
 }
 
 impl Storage for Memory {
-    fn read(&mut self, id: &str) -> Result<Option<Record>> {
+    fn read(&mut self, reference: &Reference) -> Result<Option<Record>> {
         Ok(self
             .records
-            .get(id)
+            .get(reference.id())
             .map(|(version, data)| Record::new(version.clone(), data.clone())))
     }
 
-    fn write(&mut self, id: &str, expected: Option<&str>, ciphertext: Vec<u8>) -> Result<Write> {
+    fn write(
+        &mut self,
+        reference: &Reference,
+        expected: Option<&str>,
+        ciphertext: Vec<u8>,
+    ) -> Result<Write> {
+        let id = reference.id();
         if self.records.get(id).map(|(version, _)| version.as_str()) != expected {
             return Ok(Write::Conflict);
         }

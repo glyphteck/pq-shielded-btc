@@ -10,6 +10,7 @@ pub mod bitcoin_discovery;
 mod bitcoin_inventory;
 #[cfg(target_arch = "wasm32")]
 mod bitcoin_inventory_port;
+pub mod bitcoin_invoice;
 pub mod bitcoin_machine;
 pub mod bitcoin_types;
 pub use bitcoin_inventory::rule as bitcoin_inventory_rule;

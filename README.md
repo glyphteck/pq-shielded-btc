@@ -10,7 +10,7 @@ we want people to be able to verify bitcoin for themselves, keep their payment h
 
 ## what can stay private?
 
-a payment creates [encrypted notes](delivery/src/lib.rs). the recipient finds them locally, can combine two of them and can pay someone else before the round closes. a transfer has two encrypted outputs. they can represent a payment and change or payments to two different people.
+inside a shielded round, a payment creates [encrypted notes](delivery/src/lib.rs). the recipient finds them locally, can combine two of them and can pay someone else before the round closes. a transfer has two encrypted outputs. they can represent a payment and change or payments to two different people.
 
 a public [proof](src/clearing.rs) lets other wallets check authorization, conservation of value and one-time use without a list of senders, recipients and amounts for the internal payments. wallets combine many transfers and withdrawals into a few proofs. in a full round the [bitcoin transactions](src/witness.rs) carry the entire encrypted history, including those proofs. holders can give a scanner [read access](BOUNDARIES.md#incoming-history) without permission to spend.
 
@@ -20,9 +20,11 @@ a public [proof](src/clearing.rs) lets other wallets check authorization, conser
 
 **on ordinary bitcoin**, wallets check the proofs. each funder must sign the same transaction paying out the round. until then a recipient holds a conditional claim. [each wallet](REPRODUCING.md#private-orders) can cap the amount and time it will risk and require matching payouts beyond its own. with the [complete signed package](BOUNDARIES.md#bitcoin-ownership), a holder can relay the transactions independently if the funding still stands. after confirmation each recipient controls one or more separate bitcoin outputs.
 
-a [prefunded channel](src/channel.rs) lets a recipient collect a signed claim on their own before a deadline. a [pre-signed split](src/channel/fanout.rs) lets several recipients keep their own paths to a payout. both use conventional signatures while funds are locked. [compare what each holder must keep](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin).
+**what if the sender disappears?** a [prefunded channel](src/channel/offline.rs) lets the sender deliver several private payments together and disconnect. the recipient checks each one, keeps a signed close and must confirm it before the refund deadline. a [pre-signed split](src/channel/fanout.rs) gives several recipients separate paths to their payouts. both use conventional signatures while funds are locked.
 
-**in the optional research build**, a modified bitcoin core verifies a proof when someone spends from a shared pool. a holder with their backup, public history, current pool state, a prover and fees can withdraw without asking the sender. [the proposed rule](research/PROTOCOL.md) runs on disconnected regtest.
+**what if everyone goes offline?** a sender can pay [one-use bitcoin addresses](src/inbox.rs) directly. each recipient can find and spend their own outputs later, with no refund deadline. the sender can split different totals across equal-sized payments and encrypts the breakdown for each output. **each bitcoin amount is public.** the transaction omits the grouping by recipient. timing, change and later spends can still give it away. [try both cases](REPRODUCING.md#what-if-the-sender-disconnects) · [compare the backups](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin)
+
+**in the optional research build**, a modified bitcoin core verifies private payments against a shared bitcoin balance. a sender can pay [offline recipients](research/README.md#independent-payments) directly or leave a sealed authorization they can settle later. after confirmation the recipient can recover from a seed and validated blocks, then prove a withdrawal alone. deposits and withdrawals are public. each update still spends one shared output. [replay the payments](research/README.md#check-an-existing-payment) on disconnected regtest or [read the proposed rule](research/PROTOCOL.md).
 
 ## why post-quantum?
 

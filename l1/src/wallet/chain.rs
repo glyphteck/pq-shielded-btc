@@ -1,6 +1,7 @@
 use super::{
     host::{decode, invalid, text},
-    Failure, Outpoint, Result, Wallet,
+    io::Driver,
+    Effect, Failure, Outpoint, Reply, Result,
 };
 use crate::{
     bitcoin_inventory::rule,
@@ -73,18 +74,44 @@ fn txid(value: &Value) -> Result<Txid> {
     text(value)?.parse().map_err(|_| invalid())
 }
 
-impl Wallet<'_> {
-    pub(super) fn summary(&mut self, address: &str) -> Result<Value> {
-        let usage = self.chain.activity(address)?;
+impl Driver {
+    async fn block_hash(&self, height: u32) -> Result<BlockHash> {
+        match self.io.call(Effect::BlockHash(height)).await? {
+            Reply::BlockHash(hash) => Ok(hash),
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) async fn identity(&self, network: &str) -> Result<Value> {
+        let genesis = self.block_hash(0).await?;
+        let anchor = self.block_hash(1).await?;
+        rule(
+            "providerIdentity",
+            json!({
+                "network": network,
+                "genesisHash": genesis.to_string(),
+                "anchorHash": anchor.to_string()
+            }),
+        )
+    }
+
+    pub(super) async fn summary(&self, address: &str) -> Result<Value> {
+        let Reply::Activity(usage) = self.io.call(Effect::Activity(address.to_owned())).await?
+        else {
+            return Err(invalid());
+        };
         rule(
             "addressSummary",
             json!({"chainTxCount": usage.confirmed, "mempoolTxCount": usage.pending}),
         )
     }
 
-    fn unspent(&mut self, address: &str) -> Result<Value> {
+    async fn unspent(&self, address: String) -> Result<Value> {
+        let Reply::Unspent(coins) = self.io.call(Effect::Unspent(address)).await? else {
+            return Err(invalid());
+        };
         let mut rows = Vec::new();
-        for coin in self.chain.unspent(address)? {
+        for coin in coins {
             let row = rule(
                 "coreUnspentOutput",
                 json!({
@@ -99,8 +126,10 @@ impl Wallet<'_> {
         Ok(Value::Array(rows))
     }
 
-    fn output(&mut self, point: OutPoint) -> Result<Value> {
-        let observed = self.chain.output(point)?;
+    async fn output(&self, point: OutPoint) -> Result<Value> {
+        let Reply::Output(observed) = self.io.call(Effect::Output(point)).await? else {
+            return Err(invalid());
+        };
         let mature = rule(
             "maturity",
             json!({"coinbase": observed.coinbase, "confirmations": observed.confirmations}),
@@ -116,65 +145,78 @@ impl Wallet<'_> {
         Ok(row)
     }
 
-    pub(super) fn relay(&mut self, wire: &Value) -> Result<Value> {
+    pub(super) async fn relay(&self, wire: &Value) -> Result<Value> {
         let signed = bytes(wire, MAX_WEIGHT, "invalid signed bitcoin transaction")?;
-        let id = self.chain.broadcast(&signed)?;
+        let Reply::Broadcast(id) = self.io.call(Effect::Broadcast(signed)).await? else {
+            return Err(invalid());
+        };
         Ok(json!({"txid": id.to_string()}))
     }
 
-    pub(super) fn observe(&mut self, method: &str, args: &[Value]) -> Result<Value> {
+    pub(super) async fn observe(&self, method: &str, args: &[Value]) -> Result<Value> {
         match method {
-            "identity" => {
-                let genesis = self.chain.block_hash(0)?;
-                let anchor = self.chain.block_hash(1)?;
-                rule(
-                    "providerIdentity",
-                    json!({"network": self.network, "genesisHash": genesis.to_string(), "anchorHash": anchor.to_string()}),
-                )
-            }
-            "checkpoint" => Ok(self.chain.checkpoint()?.wire()),
+            "checkpoint" => match self.io.call(Effect::Checkpoint).await? {
+                Reply::Checkpoint(tip) => Ok(tip.wire()),
+                _ => Err(invalid()),
+            },
             "unspentBatch" => {
                 let addresses: Vec<String> = decode(args[0].clone())?;
-                addresses.iter().map(|a| self.unspent(a)).collect()
+                let mut rows = Vec::with_capacity(addresses.len());
+                for address in addresses {
+                    rows.push(self.unspent(address).await?);
+                }
+                Ok(rows.into())
             }
             "outputs" => {
                 let points: Vec<Outpoint> = decode(args[0].clone())?;
-                points
-                    .into_iter()
-                    .map(|p| {
-                        self.output(OutPoint::new(
-                            p.txid.parse().map_err(|_| invalid())?,
-                            p.output_index,
-                        ))
-                    })
-                    .collect()
-            }
-            "output" => self.output(OutPoint::new(txid(&args[0])?, decode(args[1].clone())?)),
-            "transactionStatus" => Ok(match self.chain.status(txid(&args[0])?)? {
-                None => Value::Null,
-                Some(Status::Pending) => json!({"confirmed": false}),
-                Some(Status::Confirmed(block)) => {
-                    let mut status = block.wire();
-                    status["confirmed"] = true.into();
-                    status
+                let mut rows = Vec::with_capacity(points.len());
+                for point in points {
+                    let txid = point.txid.parse().map_err(|_| invalid())?;
+                    rows.push(self.output(OutPoint::new(txid, point.output_index)).await?);
                 }
-            }),
+                Ok(rows.into())
+            }
+            "output" => {
+                self.output(OutPoint::new(txid(&args[0])?, decode(args[1].clone())?))
+                    .await
+            }
+            "transactionStatus" => {
+                let Reply::Status(observed) = self.io.call(Effect::Status(txid(&args[0])?)).await?
+                else {
+                    return Err(invalid());
+                };
+                Ok(match observed {
+                    None => Value::Null,
+                    Some(Status::Pending) => json!({"confirmed": false}),
+                    Some(Status::Confirmed(block)) => {
+                        let mut status = block.wire();
+                        status["confirmed"] = true.into();
+                        status
+                    }
+                })
+            }
             "rawTransaction" => {
                 let id = txid(&args[0])?;
-                let tx = self.chain.transaction(id)?;
+                let Reply::Transaction(tx) = self.io.call(Effect::Transaction(id)).await? else {
+                    return Err(invalid());
+                };
                 if tx.total_size() > MAX_BYTES || tx.compute_txid() != id {
                     return Err(Failure::new("bitcoin source transaction mismatch"));
                 }
                 Ok(serialize_hex(&tx).into())
             }
             "blockHash" => Ok(self
-                .chain
-                .block_hash(decode(args[0].clone())?)?
+                .block_hash(decode(args[0].clone())?)
+                .await?
                 .to_string()
                 .into()),
             "json" => {
                 let limit = decode(args[1].clone())?;
-                let Some(body) = self.chain.ord(text(&args[0])?, limit)? else {
+                let path = text(&args[0])?.to_owned();
+                let Reply::Ord(body) = self.io.call(Effect::Ord { path, limit }).await? else {
+                    return Err(invalid());
+                };
+                let Some(body) = body else {
                     return Ok(Value::Null);
                 };
                 if body.len() > limit {

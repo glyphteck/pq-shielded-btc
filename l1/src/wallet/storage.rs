@@ -1,8 +1,9 @@
 use super::{
     host::{decode, invalid, now},
-    Failure, Result, Wallet,
+    io::Driver,
+    Effect as Request, Failure, Reply as Response, Result,
 };
-pub use crate::bitcoin_store::Record;
+pub use crate::bitcoin_store::{Record, Reference};
 use crate::{
     bitcoin_machine::Machine,
     bitcoin_store::{Command, Effect, Output, Reply},
@@ -23,11 +24,16 @@ pub enum Write {
 /// A versioned object store. Reads must distinguish absence from a failed
 /// request. All bytes crossing this boundary are encrypted by the wallet.
 pub trait Storage {
-    fn read(&mut self, id: &str) -> Result<Option<Record>>;
+    fn read(&mut self, reference: &Reference) -> Result<Option<Record>>;
 
     /// Atomic compare and swap. None means create only. Return Applied only
     /// after durable commit, and Err only for a definite local failure.
-    fn write(&mut self, id: &str, expected: Option<&str>, ciphertext: Vec<u8>) -> Result<Write>;
+    fn write(
+        &mut self,
+        reference: &Reference,
+        expected: Option<&str>,
+        ciphertext: Vec<u8>,
+    ) -> Result<Write>;
 }
 
 fn parse(bytes: Vec<u8>) -> Result<Value> {
@@ -39,8 +45,13 @@ fn encode(value: &Value) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| invalid())
 }
 
-impl Wallet<'_> {
-    pub(super) fn persist(&mut self, machine: &Machine, method: &str, arg: Value) -> Result<Value> {
+impl Driver {
+    pub(super) async fn persist(
+        &self,
+        machine: &Machine,
+        method: &str,
+        arg: Value,
+    ) -> Result<Value> {
         let command = match method {
             "read" => Command::Read,
             "update" => Command::Update(decode(arg["expectedRevision"].clone())?),
@@ -51,7 +62,7 @@ impl Wallet<'_> {
             "blobHex" => Command::ReadBlob(decode(arg)?),
             _ => return Err(invalid()),
         };
-        let mut store = self.store.operation(command);
+        let mut store = self.session.store.operation(command);
         let mut reply = None;
         loop {
             let effect = match store.step(reply.take()).map_err(|_| invalid())? {
@@ -67,19 +78,25 @@ impl Wallet<'_> {
                 Step::Request(effect) => effect,
             };
             reply = Some(match effect {
-                Effect::Read { reference } => Reply::Read(self.storage.read(reference.id())?),
+                Effect::Read { reference } => match self.io.call(Request::Read(reference)).await? {
+                    Response::Read(record) => Reply::Read(record),
+                    _ => return Err(invalid()),
+                },
                 Effect::Write {
                     reference,
                     version,
                     bytes,
                 } => {
-                    match self
-                        .storage
-                        .write(reference.id(), version.as_deref(), bytes)?
-                    {
-                        Write::Applied => Reply::Applied,
-                        Write::Conflict => Reply::Conflict,
-                        Write::Unknown => Reply::Unknown,
+                    let request = Request::Write {
+                        reference,
+                        expected: version,
+                        ciphertext: bytes,
+                    };
+                    match self.io.call(request).await? {
+                        Response::Write(Write::Applied) => Reply::Applied,
+                        Response::Write(Write::Conflict) => Reply::Conflict,
+                        Response::Write(Write::Unknown) => Reply::Unknown,
+                        _ => return Err(invalid()),
                     }
                 }
                 Effect::Mutate { bytes } => {

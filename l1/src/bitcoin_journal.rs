@@ -49,16 +49,33 @@ fn kind(cmd: Command) -> Result<Kind> {
             Kind::InscriptionTransfer
         }
         Command::PreparePayment | Command::SendPayment => Kind::Payment,
-        _ => return Err(Failure::coded("bitcoin/input", "explicit operation type required")),
+        _ => {
+            return Err(Failure::coded(
+                "bitcoin/input",
+                "explicit operation type required",
+            ))
+        }
     })
 }
 // A host bound to a single network also scopes local reads and mutations,
 // which never visit the chain provider's network guard.
-fn scoped(op: &Operation, network: Option<&Value>) -> Result<()> {
+fn scoped(op: &Operation, network: Option<&Value>, wallet_id: Option<&Value>) -> Result<()> {
     check(
         network.is_none_or(|net| net == &op.network),
         "bitcoin/network",
         "wrong bitcoin wallet network",
+    )?;
+    // A payment-only visit cannot inspect, release, resume or sign work
+    // retained by a different wallet or another kind of operation.
+    check(
+        wallet_id.is_none_or(|id| {
+            network.is_some()
+                && op.kind == Kind::Payment
+                && !text(id).is_empty()
+                && id == op.wallet_id()
+        }),
+        "bitcoin/wallet",
+        "wrong bitcoin payment wallet",
     )
 }
 fn available(s: &Value, op: &Operation, msg: &'static str) -> Result<()> {
@@ -710,11 +727,12 @@ pub async fn run(h: &Host, cmd: Command, a: &Value) -> Result<Value> {
         let key = id.to_owned();
         let user = uid.clone();
         let network = a.get("network").cloned();
+        let wallet_id = a.get("walletId").cloned();
         let s = h
             .update(None, move |mut next| {
                 active(&next)?;
                 let op = operation(&next, &key, &user)?;
-                scoped(&op, network.as_ref())?;
+                scoped(&op, network.as_ref(), wallet_id.as_ref())?;
                 check(
                     op.state == State::Prepared,
                     "bitcoin/pending",
@@ -750,7 +768,7 @@ pub async fn run(h: &Host, cmd: Command, a: &Value) -> Result<Value> {
         id
     };
     let op = operation(&s, id, uid)?;
-    scoped(&op, a.get("network"))?;
+    scoped(&op, a.get("network"), a.get("walletId"))?;
     if cmd == Command::Operation {
         return Ok(public(&op));
     }

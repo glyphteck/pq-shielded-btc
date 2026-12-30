@@ -32,6 +32,50 @@ CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 cargo run --release --locked --example tr
 
 this creates one new proof. the example encodes the payment, verifies it from the public bytes, rejects a repeat and checks each wallet’s balance. it never starts a node, signs a bitcoin transaction or writes a wallet. use the [recorded round](README.md#replay-the-public-round) to check bitcoin settlement without creating proofs.
 
+the example times [`Wallet::pay`](src/wallet.rs) from input selection through encrypted note creation and proving. the wallets, initial credit and invoice already exist. encoding, verification and the balance checks follow that timer.
+
+### time a payment and withdrawal
+
+the [wallet test](tests/rounds/outputs.rs) creates **two fresh proofs**. first a holder pays a recipient, requests a public payout and keeps private change. then the recipient restores a backup and requests a payout independently. both payouts are ledger instructions. this test uses synthetic credits and has no bitcoin spending authority.
+
+the default release build uses the serial prover. setting `RAYON_NUM_THREADS` alone cannot enable parallel work. the root [`parallel` feature](Cargo.toml) enables only `p3-uni-stark/parallel`. the timed linux build also targeted its own cpu. use that executable only on the machine that built it.
+
+with the locked dependencies cached, choose one build. for the default measurement omit `RUSTFLAGS` and `--features parallel`. keep compilation outside the timer.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4 \
+  cargo test --release --offline --locked --features parallel -j1 --lib --no-run
+```
+
+set the shell variable `test_binary` to the exact executable path printed by cargo. from the repository root run the named test with GNU `timeout`.
+
+```sh
+RAYON_NUM_THREADS=4 timeout -k 3s 90s "$test_binary" \
+  wallet::tests::payment_with_a_payout_leaves_the_offline_recipient_an_independent_exit \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+`prepare` includes wallet work and a fresh proof. the recipient restores the backup and checks the incoming amount before the withdrawal timer starts. `through verification` includes preparation, encoding, decoding and application to the ledger. `decode/verify` measures the last two steps inside that total. the process also checks duplicate rejection, restored change and the untouched balance.
+
+one run per build on the same linux x86-64 machine with a four-core quota and rustc 1.101.0 gave these times. both used fresh randomness. the second build changed cpu targeting and parallelism together. this comparison cannot separate their effects or establish a latency guarantee.
+
+| build and operation | prepare | decode/verify | through verification |
+| --- | ---: | ---: | ---: |
+| default · payment and payout | 14.736 s | 12.406 ms | 14.748 s |
+| default · recipient withdrawal | 14.972 s | 3.956 ms | 14.976 s |
+| parallel, native cpu · payment and payout | 4.900 s | 5.919 ms | 4.906 s |
+| parallel, native cpu · recipient withdrawal | 2.910 s | 17.129 ms | 2.927 s |
+
+the whole process took 29.747 s by default and 7.850 s with the native parallel build. peak resident memory was about 1.25 GiB in both runs. these numbers exclude bitcoin funding, signatures, settlement and confirmation. see [the funded invoice](COMPARISON.md#what-if-the-payer-leaves-before-the-receiver-checks-the-payment) for those separate costs.
+
+to check existing proofs on the same binary, run the [receipt test](tests/rounds/index.rs) alone. it reads [the batch](fixtures/regtest.json) and [the repeated payments](fixtures/receipts.json), checks the complete history and rejects missing data. it needs no bitcoin node or wallet and creates no proofs.
+
+```sh
+RAYON_NUM_THREADS=4 timeout -k 3s 90s "$test_binary" \
+  index::tests::an_included_payout_needs_the_complete_payment_history \
+  --exact --test-threads=1
+```
+
 ## create a round
 
 the stock runner reads a directory of local instructions. [the recorded plan](tests/rounds/batch) exercises two payment windows and one combined withdrawal group. [the forwarding plan](tests/rounds/forward) lets a recipient pay someone else before the round closes.
@@ -113,6 +157,70 @@ the [circulation plan](tests/rounds/circulation) uses two deposits for eight wal
 - **size.** the [relay](delivery/src/mix.rs) limits each batch to 16 MiB. the [file reader](regtest/src/round.rs) limits each input and the saved block file to 16 MiB.
 
 a small round with a single funder and distinctive balances can reveal much of the payment history. compare [what an observer sees](BOUNDARIES.md#what-an-observer-sees) with what you know from the order files.
+
+## what if the sender disconnects?
+
+to operate a prefunded invoice with two independent local roles, see the [participant protocol](INVOICE.md). the host supplies authenticated peer messages and a pinned regtest history. the separate recording commands below exercise complete synthetic histories.
+
+start with a stock `bitcoind` on the path. these commands use only [public channel blocks](fixtures/offline.json) and [public address payments](fixtures/inbox.json). they never open a wallet, sign or generate a proof. each replay starts a fresh, disconnected node and checks the spends and reorganizations. the two python commands need no node and measure bytes and fees without verifying the signatures.
+
+```sh
+cargo run --release --locked -- replay-inbox fixtures/inbox.json
+cargo run --release --locked -- replay-offline fixtures/offline.json
+python3 -IB examples/budget.py --round fixtures/inbox.json
+python3 -IB examples/budget.py --round fixtures/offline.json
+```
+
+compare [the measurements](COMPARISON.md#what-if-the-payer-leaves-before-the-receiver-checks-the-payment). the blocks contain no private keys or invoice instructions. public replay verifies the bitcoin outcomes. it cannot demonstrate that someone received or decrypted an off-chain message.
+
+`replay-offline` [reconstructs a signed claim from the blocks](src/channel/recording.rs). at the funded tip it times issuing a ticket and inspecting it again. the report counts local bitcoin core requests and searches of the block filters. both checks should report zero searches while the exact funding output remains unspent. after the payment is collected and the rollback is reversed, the reader must search history to identify the confirmed spend. these timings cover the signed claim alone.
+
+**price a plan first.** these commands need no node, keys or new proofs. edit the [channel instructions](tests/rounds/offline.json) or [address instructions](tests/rounds/inbox.json) to compare different distributions.
+
+```sh
+cargo run --release --locked -- quote-offline tests/rounds/offline.json
+cargo run --release --locked -- quote-inbox tests/rounds/inbox.json
+```
+
+the channel quote separates two outcomes. a successful payment pays the funding, claim and sweep fees. the timeout pays the funding and refund fees. `returned_sats` is the payer’s refund before spending it again. the inbox quote includes one independent collection per output. both report `collected_sats` after those spends. the quotes matched the actual miner fees and collections in both [recorded experiments](COMPARISON.md#independent-exit-experiments). each quote describes a private plan. keep it local.
+
+to exercise private delivery, use the [stock setup](#create-a-round), disposable data and unused output files. both creation commands invoke the one-time signer. `offline` also generates fresh proofs. both can be expensive. the driver checks the quote before creating keys and reconciles it with the public recording before saving it.
+
+```sh
+python3 prepare.py
+cargo run --release --locked -- offline tests/rounds/offline.json ./close.json
+cargo run --release --locked -- replay-offline ./close.json
+cargo run --release --locked -- inbox tests/rounds/inbox.json ./inbox.json
+cargo run --release --locked -- replay-inbox ./inbox.json
+```
+
+| input | what changes |
+| --- | --- |
+| `payments_sats` in `offline` | an ordered list of up to 32 positive amounts for one recipient. their sum must cover a later spend and a non-dust output |
+| `recipients[].outputs` in `inbox` | each list of amounts funds one fresh address. give a recipient several lists to pay them in separate coins. up to 32 payout addresses in all, plus sender change |
+| `minimum_other_outputs` | sender’s minimum number of same-value payouts to other recipients for each coin. zero allows a single payout. a second address in the same allocation and sender change do not count |
+| `capacity_sats`, `refund_blocks` in `offline` | prefunded balance and relative refund delay. leave the payer enough change for a separate spend and time to confirm. the channel checks the first claim against dust too |
+| `wait_blocks` in `inbox` | empty regtest blocks mined with all wallets stopped. this simulates absence and has no effect on the spending script |
+
+in [the channel](src/channel/offline/demo.rs), the receiver supplies an authenticated invoice before disconnecting. the sender funds the channel, sends one encrypted packet and shuts down. only the last cumulative payment gets a receiver signature. a restarted wallet checks the signed close offline, then checks the live branch before relay. the recording has `funding`, `collected` and `expired` block lists. the latter two continue the same prefix on different branches.
+
+in [the inbox](src/inbox/demo.rs), recipients provide fresh addresses and can leave before the sender chooses amounts. the sender pays them in one transaction. each returning wallet gets the same `blocks` prefix with no sender message or other recipient's spend. its own node validates the blocks. the payout key controls the bitcoin. the recipient uses the delivery seed with `itemization` to check the private breakdown.
+
+the sender can count matching payouts outside an allocation. the receiver cannot see the allocation list or the change label. [`minimum_other_payouts`](src/inbox.rs) excludes every address in the receiver’s own list, including spent outputs, and reserves one possible match for change. in the example the recipient with two of the three equal coins can establish **zero** additional matches under that rule. the recipient with one can establish **one**. a script count never establishes the number of distinct owners.
+
+[`Payment::scan`](src/inbox.rs) reads block headers and compact filters for the whole interval. it locates the payments and any later spends together. for each live payment the witness reveals the script of the funding coin. a second filter pass locates those coins and verifies their actual amounts and scripts. the wallet makes no address, transaction ID or unspent-output queries. `Payment::find` selects one address.
+
+**try recovery after shutting down the node.** this [example](examples/inbox-scan.rs) obtains validated checkpoints, stops core and calls `Payment::discover` with public data alone. it compares single-block requests, pages of 16 blocks and two complete sequential reads. the last policy makes the same requests even with an empty balance. a local cache can serve the second pass. the reader checks the same keys before and after their payouts are spent and rejects missing or incorrect source data.
+
+```sh
+cargo run --release --locked --example inbox-scan -- fixtures/inbox.json
+```
+
+in a real wallet the list of payout scripts comes from its local backup. the public benchmark reconstructs it from the later spends. a filter hit can reveal a block of interest. the wallet must choose its own validated chain and [filter checkpoints](INDEX.md), independently of the archive. verification of block data on its own cannot select the current branch or enforce all bitcoin rules.
+
+each recipient spends one coin at a time on an isolated node. after each spend the wallet must still find every remaining payment. the driver orders the independent spends by public outpoint before submission and mines them together. `replay-inbox` imports that history, disconnects the collection block, repeats discovery using just the public scripts and reconnects the same branch. `python3 -IB examples/budget.py --round ./inbox.json` reports the public amounts and fees independently. in this demonstration, spending every payment at once reveals which output was change. see the [comparison](COMPARISON.md#what-if-the-recipient-may-stay-offline-indefinitely).
+
+the public replays verify bitcoin outcomes. they cannot demonstrate successful decryption or reconstruct the private interaction. [what must survive a restart](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin)
 
 ## recover a wallet locally
 

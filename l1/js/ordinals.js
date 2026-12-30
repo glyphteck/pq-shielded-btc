@@ -41,7 +41,7 @@ export function createOrdinalsClassifier({ bitcoinInventoryRule, runBitcoinInven
         const packet = await admission.read(dispatch, { isCurrent: () => !closed && ownerCurrent() && now() < deadline });
         try {
             ready();
-            if (!packet.response.ok) throw unavailable();
+            if (packet.response.status !== 200) throw unavailable();
             const result = JSON.parse(decoder.decode(await readResponse(packet.response, limit)));
             ready(); return result;
         } catch (error) {

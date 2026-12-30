@@ -18,10 +18,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -139,7 +140,7 @@ const REQUEST_ID: &str = "suite";
 #[derive(Serialize)]
 struct Request<'a, T> {
     jsonrpc: &'static str,
-    id: &'static str,
+    id: &'a str,
     method: &'a str,
     params: T,
 }
@@ -169,18 +170,131 @@ struct RpcError {
     message: String,
 }
 
+impl<T> Response<T> {
+    fn checked(self, method: &str, id: &str) -> Result<T> {
+        ensure!(
+            self.jsonrpc == RPC_VERSION && self.id == id,
+            "wrong RPC response"
+        );
+        match (self.result, self.error) {
+            (Some(value), None) => Ok(value),
+            (None, Some(error)) => bail!("bitcoind {method} ({}): {}", error.code, error.message),
+            _ => bail!("expected exactly one result or error for {method}"),
+        }
+    }
+}
+
+// The local node sends an HTTP/1.1 body of known size. Waiting for it
+// to close the socket would also time its next disconnect sweep.
+fn rpc_body(input: &mut impl BufRead) -> Result<String> {
+    // A batch of 16 full blocks can carry 128,000,000 hex characters.
+    const MAX_BODY: u64 = 128 * 1024 * 1024;
+    let mut header = input.take(8 * 1024);
+    let mut line = String::new();
+    header.read_line(&mut line)?;
+    let (status, reason) = line
+        .strip_suffix("\r\n")
+        .and_then(|s| s.strip_prefix("HTTP/1.1 "))
+        .and_then(|s| s.split_once(' '))
+        .context("invalid HTTP status")?;
+    ensure!(
+        matches!(status.as_bytes(), [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'])
+            && !reason.contains('\r'),
+        "invalid HTTP status"
+    );
+    let mut length = None;
+    loop {
+        line.clear();
+        header.read_line(&mut line)?;
+        let field = line
+            .strip_suffix("\r\n")
+            .context("incomplete HTTP headers")?;
+        if field.is_empty() {
+            break;
+        }
+        let (name, value) = field.split_once(':').context("invalid HTTP field")?;
+        ensure!(
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !value.contains('\r'),
+            "invalid HTTP field"
+        );
+        ensure!(
+            !name.eq_ignore_ascii_case("Transfer-Encoding"),
+            "unexpected transfer coding"
+        );
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let n = value.trim_matches([' ', '\t']);
+            ensure!(
+                length.is_none() && n.bytes().all(|b| b.is_ascii_digit()),
+                "invalid HTTP length"
+            );
+            length = Some(n.parse::<u64>()?);
+        }
+    }
+    let len = length.context("missing HTTP length")?;
+    ensure!(len <= MAX_BODY, "oversized RPC reply");
+    let mut body = String::new();
+    let count = header.into_inner().take(len).read_to_string(&mut body)?;
+    ensure!(count as u64 == len, "short RPC reply");
+    Ok(body)
+}
+
 fn rpc_result<T: DeserializeOwned>(method: &str, body: &str) -> Result<T> {
     let reply: Response<T> =
         serde_json::from_str(body).with_context(|| format!("invalid bitcoind {method} reply"))?;
+    reply.checked(method, REQUEST_ID)
+}
+
+// JSON-RPC allows responses in any order. Do not associate a filter with
+// a height until each requested identifier has been seen exactly once.
+fn batch_results<T: DeserializeOwned>(method: &str, body: &str, count: usize) -> Result<Vec<T>> {
+    let replies: Vec<Response<T>> =
+        serde_json::from_str(body).with_context(|| format!("invalid bitcoind {method} batch"))?;
     ensure!(
-        reply.jsonrpc == RPC_VERSION && reply.id == REQUEST_ID,
-        "wrong RPC response"
+        count > 0 && replies.len() == count,
+        "wrong RPC batch length"
     );
-    match (reply.result, reply.error) {
-        (Some(value), None) => Ok(value),
-        (None, Some(error)) => bail!("bitcoind {method} ({}): {}", error.code, error.message),
-        _ => bail!("expected exactly one result or error for {method}"),
+    let mut result: Vec<_> = (0..count).map(|_| None).collect();
+    for reply in replies {
+        let i = reply.id.parse::<usize>()?;
+        let slot = result.get_mut(i).context("unknown RPC id")?;
+        ensure!(slot.is_none(), "duplicate RPC id");
+        *slot = Some(reply.checked(method, &i.to_string())?);
     }
+    result
+        .into_iter()
+        .collect::<Option<Vec<T>>>()
+        .context("missing RPC id")
+}
+
+#[derive(Deserialize)]
+struct Basic {
+    filter: String,
+    header: String,
+}
+
+impl Basic {
+    fn decode(self) -> Result<(bitcoin::bip158::BlockFilter, bitcoin::bip158::FilterHeader)> {
+        Ok((
+            bitcoin::bip158::BlockFilter {
+                content: hex::decode(self.filter)?,
+            },
+            self.header.parse()?,
+        ))
+    }
+}
+
+fn decode_header(hash: bitcoin::BlockHash, raw: &str) -> Result<bitcoin::block::Header> {
+    let header: bitcoin::block::Header = deserialize(&hex::decode(raw)?)?;
+    ensure!(header.block_hash() == hash, "wrong block header");
+    Ok(header)
+}
+
+fn decode_block(hash: bitcoin::BlockHash, raw: &str) -> Result<Block> {
+    let block: Block = deserialize(&hex::decode(raw)?)?;
+    ensure!(block.block_hash() == hash, "wrong block");
+    Ok(block)
 }
 
 #[derive(Deserialize)]
@@ -337,6 +451,9 @@ pub struct RegtestNode {
     child: Child,
     port: u16,
     cookie_path: PathBuf,
+    rpc_posts: AtomicUsize,
+    rpc_nanos: AtomicU64,
+    history_scans: AtomicUsize,
 }
 
 impl RegtestNode {
@@ -361,6 +478,8 @@ impl RegtestNode {
                 "-rpcbind=127.0.0.1",
                 "-rpcallowip=127.0.0.1",
             ])
+            // The participant's inherited control pipe belongs to its host.
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -371,6 +490,9 @@ impl RegtestNode {
             child,
             port,
             cookie_path,
+            rpc_posts: AtomicUsize::new(0),
+            rpc_nanos: AtomicU64::new(0),
+            history_scans: AtomicUsize::new(0),
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -411,14 +533,58 @@ impl RegtestNode {
     }
 
     fn rpc<T: DeserializeOwned>(&self, method: &str, params: impl Serialize) -> Result<T> {
-        let cookie = Zeroizing::new(fs::read_to_string(&self.cookie_path)?);
-        let auth = Zeroizing::new(Base64::encode_string(cookie.trim().as_bytes()));
-        let body = serde_json::to_string(&Request {
+        let body = self.post(&Request {
             jsonrpc: RPC_VERSION,
             id: REQUEST_ID,
             method,
             params,
         })?;
+        rpc_result(method, &body)
+    }
+
+    fn batch<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &[impl Serialize],
+    ) -> Result<Vec<T>> {
+        let ids: Vec<_> = (0..params.len()).map(|i| i.to_string()).collect();
+        let calls: Vec<_> = ids
+            .iter()
+            .zip(params)
+            .map(|(id, params)| Request {
+                jsonrpc: RPC_VERSION,
+                id,
+                method,
+                params,
+            })
+            .collect();
+        batch_results(method, &self.post(&calls)?, calls.len())
+    }
+
+    /// Completed local RPC transports on this handle. A batch is one POST.
+    pub fn rpc_posts(&self) -> usize {
+        self.rpc_posts.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative time from connect through reading each complete response.
+    pub fn rpc_time(&self) -> Duration {
+        Duration::from_nanos(self.rpc_nanos.load(Ordering::Relaxed))
+    }
+
+    fn post(&self, request: &impl Serialize) -> Result<String> {
+        let (started, mut response) = self.send_post(request)?;
+        let body = rpc_body(&mut response)?;
+        self.rpc_nanos
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.rpc_posts.fetch_add(1, Ordering::Relaxed);
+        Ok(body)
+    }
+
+    fn send_post(&self, request: &impl Serialize) -> Result<(Instant, BufReader<TcpStream>)> {
+        let cookie = Zeroizing::new(fs::read_to_string(&self.cookie_path)?);
+        let auth = Zeroizing::new(Base64::encode_string(cookie.trim().as_bytes()));
+        let body = serde_json::to_string(request)?;
+        let rpc_start = Instant::now();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -429,10 +595,7 @@ impl RegtestNode {
             body.len()
         ));
         stream.write_all(req.as_bytes())?;
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp)?;
-        let (_, json_body) = resp.split_once("\r\n\r\n").context("malformed HTTP")?;
-        rpc_result(method, json_body)
+        Ok((rpc_start, BufReader::new(stream)))
     }
 
     pub fn height(&self) -> Result<u32> {
@@ -452,6 +615,11 @@ impl RegtestNode {
             CoinHistory::Spent(tx) => Some(tx),
             CoinHistory::Missing | CoinHistory::Unspent(_) => None,
         })
+    }
+
+    /// Full filter scans requested for coin history on this isolated node.
+    pub fn history_scans(&self) -> usize {
+        self.history_scans.load(Ordering::Relaxed)
     }
 
     /// Distinguish a payment absent on this branch from a payment the
@@ -478,6 +646,7 @@ impl RegtestNode {
         // alone can silently omit a range with an unavailable filter.
         self.basic_filter(tip.1)?;
         let descriptor = format!("raw({})", hex::encode(coin.output.script_pubkey.as_bytes()));
+        self.history_scans.fetch_add(1, Ordering::Relaxed);
         let scan: Scan = self.rpc("scanblocks", ("start", [descriptor], 0, tip.0))?;
         ensure!(
             scan.completed && scan.from_height == 0 && scan.to_height == tip.0,
@@ -524,18 +693,73 @@ impl RegtestNode {
         &self,
         hash: bitcoin::BlockHash,
     ) -> Result<(bitcoin::bip158::BlockFilter, bitcoin::bip158::FilterHeader)> {
+        self.rpc::<Basic>("getblockfilter", (hash, "basic"))?
+            .decode()
+    }
+
+    fn block_ids(&self, first: u32, last: u32) -> Result<Vec<bitcoin::BlockHash>> {
+        let heights: Vec<_> = (first..=last).map(|h| [h]).collect();
+        self.batch("getblockhash", &heights)
+    }
+
+    /// The disposable recording profiles identify their funding block
+    /// from the first non-coinbase transaction. Read only the header
+    /// metadata when checking the shape of a long coinbase prefix.
+    pub fn transaction_counts(&self, through: u32) -> Result<Vec<usize>> {
         #[derive(Deserialize)]
-        struct Basic {
-            filter: String,
-            header: String,
+        struct Summary {
+            hash: bitcoin::BlockHash,
+            height: u32,
+            #[serde(rename = "nTx")]
+            count: usize,
         }
-        let data: Basic = self.rpc("getblockfilter", (hash.to_string(), "basic"))?;
-        Ok((
-            bitcoin::bip158::BlockFilter {
-                content: hex::decode(data.filter)?,
-            },
-            data.header.parse()?,
-        ))
+        let mut counts = Vec::new();
+        const WIDTH: u32 = 128;
+        for first in (1..=through).step_by(WIDTH as usize) {
+            let last = through.min(first.saturating_add(WIDTH - 1));
+            let hashes = self.block_ids(first, last)?;
+            let summaries: Vec<Summary> = self.batch(
+                "getblockheader",
+                &hashes.iter().map(|h| (h, true)).collect::<Vec<_>>(),
+            )?;
+            for (hash, row) in hashes.into_iter().zip(summaries) {
+                ensure!(
+                    row.hash == hash && row.height as usize == counts.len() + 1 && row.count > 0,
+                    "wrong block summary"
+                );
+                counts.push(row.count);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Retrieve a public range of headers and compact filters in bounded
+    /// batches. The wallet checks the two chains against its checkpoints
+    /// before requesting any matching blocks.
+    pub fn basic_frames(
+        &self,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<(bitcoin::block::Header, bitcoin::bip158::BlockFilter)>> {
+        const WIDTH: u32 = 128;
+        ensure!(start <= end, "empty filter interval");
+        let mut frames = Vec::new();
+        for first in (start..=end).step_by(WIDTH as usize) {
+            let last = end.min(first.saturating_add(WIDTH - 1));
+            let hashes = self.block_ids(first, last)?;
+            let headers: Vec<String> = self.batch(
+                "getblockheader",
+                &hashes.iter().map(|h| (h, false)).collect::<Vec<_>>(),
+            )?;
+            let filters: Vec<Basic> = self.batch(
+                "getblockfilter",
+                &hashes.iter().map(|h| (h, "basic")).collect::<Vec<_>>(),
+            )?;
+            for ((hash, raw), filter) in hashes.into_iter().zip(headers).zip(filters) {
+                frames.push((decode_header(hash, &raw)?, filter.decode()?.0));
+            }
+        }
+        Ok(frames)
     }
 
     pub fn mine(&self, n: u32, addr: &Address) -> Result<()> {
@@ -549,17 +773,111 @@ impl RegtestNode {
         Ok(())
     }
 
+    /// A compact filter scan needs full blocks only for matching pages.
+    pub fn header(&self, height: u32) -> Result<bitcoin::block::Header> {
+        let hash: bitcoin::BlockHash = self.rpc("getblockhash", [height])?;
+        let raw: String = self.rpc("getblockheader", (hash, false))?;
+        decode_header(hash, &raw)
+    }
+
+    /// Ask the local validating node for the undo data of an included
+    /// spend. A block hash selects the transaction without a tx index.
+    pub fn spent_inputs(&self, tx: &Transaction, block: bitcoin::BlockHash) -> Result<Vec<Coin>> {
+        #[derive(Deserialize)]
+        struct Detail {
+            in_active_chain: bool,
+            blockhash: bitcoin::BlockHash,
+            hex: String,
+            vin: Vec<Input>,
+        }
+        #[derive(Deserialize)]
+        struct Input {
+            txid: bitcoin::Txid,
+            vout: u32,
+            prevout: Previous,
+        }
+        #[derive(Deserialize)]
+        struct Previous {
+            value: Box<RawValue>,
+            #[serde(rename = "scriptPubKey")]
+            script: PublicScript,
+        }
+        let detail: Detail = self.rpc(
+            "getrawtransaction",
+            (tx.compute_txid().to_string(), 2, block.to_string()),
+        )?;
+        ensure!(
+            detail.in_active_chain
+                && detail.blockhash == block
+                && detail.hex == serialize_hex(tx)
+                && detail.vin.len() == tx.input.len(),
+            "wrong confirmed spend"
+        );
+        detail
+            .vin
+            .into_iter()
+            .zip(&tx.input)
+            .map(|(item, input)| {
+                let point = OutPoint::new(item.txid, item.vout);
+                ensure!(input.previous_output == point, "wrong previous output");
+                Ok(Coin {
+                    point,
+                    output: TxOut {
+                        value: Amount::from_sat(sats(&item.prevout.value)?),
+                        script_pubkey: bitcoin::ScriptBuf::from_bytes(hex::decode(
+                            item.prevout.script.hex,
+                        )?),
+                    },
+                })
+            })
+            .collect()
+    }
+
     pub fn block(&self, height: u32) -> Result<Block> {
-        let hash: String = self.rpc("getblockhash", [height])?;
+        let hash: bitcoin::BlockHash = self.rpc("getblockhash", [height])?;
         let raw: String = self.rpc("getblock", (hash, 0))?;
-        Ok(deserialize(&hex::decode(raw)?)?)
+        decode_block(hash, &raw)
     }
 
     pub fn blocks(&self, through: u32) -> Result<Vec<String>> {
-        ensure!(self.height()? == through, "unexpected chain height");
-        (1..=through)
-            .map(|height| Ok(serialize_hex(&self.block(height)?)))
-            .collect()
+        let tip = self.tip()?;
+        ensure!(tip.0 == through, "unexpected chain height");
+        let genesis = self.rpc("getblockhash", [0])?;
+        self.blocks_after((0, genesis), tip)
+    }
+
+    /// Read the suffix following an already verified block. The first new
+    /// header must link to that block and the final tip must still be live.
+    pub fn blocks_after(
+        &self,
+        anchor: (u32, bitcoin::BlockHash),
+        tip: (u32, bitcoin::BlockHash),
+    ) -> Result<Vec<String>> {
+        let (height, mut parent) = anchor;
+        let through = tip.0;
+        ensure!(height <= through, "reversed block range");
+        let mut result = Vec::new();
+        // Full blocks can be much larger than headers or compact filters.
+        const WIDTH: u32 = 16;
+        for previous in (height..through).step_by(WIDTH as usize) {
+            let first = previous + 1;
+            let hashes = self.block_ids(first, through.min(first.saturating_add(WIDTH - 1)))?;
+            let blocks: Vec<String> = self.batch(
+                "getblock",
+                &hashes.iter().map(|h| (h, 0)).collect::<Vec<_>>(),
+            )?;
+            for (hash, raw) in hashes.into_iter().zip(blocks) {
+                let block = decode_block(hash, &raw)?;
+                ensure!(block.header.prev_blockhash == parent, "disconnected block");
+                result.push(serialize_hex(&block));
+                parent = hash;
+            }
+        }
+        ensure!(
+            parent == tip.1 && self.tip()? == tip,
+            "changed recording branch"
+        );
+        Ok(result)
     }
 
     /// Coinbases must retain the same outpoints across process restarts. Before
@@ -898,6 +1216,157 @@ mod tests {
             data.replace("initialblockdownload", "unknown"),
         ] {
             assert!(check_chain_tip(syncing.as_bytes(), "signet").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rpc_responses_end_at_the_declared_byte_count() -> Result<()> {
+        struct Fragmented<'a>(&'a [u8]);
+
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_empty(), "read past the end of the frame");
+                let n = buf.len().min(3);
+                self.0.read(&mut buf[..n])
+            }
+        }
+
+        let body = r#"{"jsonrpc":"2.0","id":"suite","result":"β"}"#;
+        let frame = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length:\t{}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut fragmented = BufReader::new(Fragmented(frame.as_bytes()));
+        let reply = rpc_body(&mut fragmented)?;
+        assert_eq!(reply, body);
+        assert_eq!(rpc_result::<String>("message", &reply)?, "β");
+        let mut remaining = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}next".as_slice();
+        assert_eq!(rpc_body(&mut remaining)?, "{}");
+        assert_eq!(remaining, b"next");
+
+        for field in [
+            "X: y",
+            "Content-Length: 3",
+            "Content-Length: +2",
+            "Content-Length: 2, 2",
+            "Content-Length: 2\r\ncontent-length: 2",
+            "Content-Length: 2\r\nContent-Length: 3",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked",
+            "Content-Length: 2\r\n invalid",
+            "Content-Length: 2\r\nContent-Length : 2",
+            "Content-Length: 18446744073709551616",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{field}\r\n\r\n{{}}");
+            assert!(rpc_body(&mut raw.as_bytes()).is_err(), "{field}");
+        }
+        for invalid in [
+            "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n",
+            "HTTP/1.1 200 OK\nContent-Length: 2\n\n{}",
+        ] {
+            assert!(rpc_body(&mut invalid.as_bytes()).is_err());
+        }
+        let mut oversized = b"HTTP/1.1 200 OK\r\nContent-Length: 134217729\r\n\r\n".as_slice();
+        assert_eq!(
+            rpc_body(&mut oversized).unwrap_err().to_string(),
+            "oversized RPC reply"
+        );
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nX: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "a".repeat(8192)
+        );
+        assert!(rpc_body(&mut big.as_bytes()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires isolated stock bitcoind on PATH"]
+    fn batched_regtest_reads_match_individual_calls_across_rollback() -> Result<()> {
+        let node = RegtestNode::start(Engine::Stock)?;
+        node.mine_empty(130)?;
+        let tip = node.tip()?;
+        // Only this control waits for the socket to close. Measure both
+        // endpoints of the same response, with no second query between them.
+        let method = "getblockchaininfo";
+        let (started, mut response) = node.send_post(&Request {
+            jsonrpc: RPC_VERSION,
+            id: REQUEST_ID,
+            method,
+            params: EMPTY,
+        })?;
+        let body = rpc_body(&mut response)?;
+        let framed = started.elapsed();
+        assert_eq!(response.read(&mut [0])?, 0);
+        let closed = started.elapsed();
+        assert_eq!(
+            rpc_result::<Blockchain>(method, &body)?.tip("regtest")?,
+            tip
+        );
+        println!(
+            "single RPC   {} body bytes   frame {framed:?}   through EOF {closed:?}   extra wait {:?}",
+            body.len(),
+            closed - framed
+        );
+
+        node.basic_filter(tip.1)?;
+        let start = Instant::now();
+        let mut expected = Vec::new();
+        for height in 1..=tip.0 {
+            let header = node.header(height)?;
+            expected.push((header, node.basic_filter(header.block_hash())?.0.content));
+        }
+        let individual = start.elapsed();
+        let start = Instant::now();
+        let frames = node.basic_frames(1, tip.0)?;
+        let batched = start.elapsed();
+        assert_eq!(frames.len(), expected.len());
+        for ((header, filter), (wanted, content)) in frames.iter().zip(&expected) {
+            assert_eq!(header, wanted);
+            assert_eq!(&filter.content, content);
+        }
+        println!(
+            "{} header and filter pairs   {:?} individual RPCs   {:?} batched",
+            tip.0, individual, batched
+        );
+        assert!(node.basic_frames(2, 1).is_err());
+        assert_eq!(node.transaction_counts(tip.0)?, vec![1; 130]);
+        let blocks = node.blocks(tip.0)?;
+        for h in [1, 16, 17, 128, 129, 130] {
+            assert_eq!(blocks[h as usize - 1], serialize_hex(&node.block(h)?));
+        }
+        let anchor = (113, node.header(113)?.block_hash());
+        assert_eq!(node.blocks_after(anchor, tip)?, blocks[113..]);
+        assert!(node.blocks_after(tip, tip)?.is_empty());
+        assert!(node.blocks_after(tip, anchor).is_err());
+        assert!(node.blocks_after((113, tip.1), tip).is_err());
+        node.check_rollback(128, |short| {
+            assert!(short.blocks(tip.0).is_err());
+            assert_eq!(short.blocks(127)?, blocks[..127]);
+            assert_eq!(short.blocks_after(anchor, short.tip()?)?, blocks[113..127]);
+            Ok(())
+        })?;
+        assert_eq!(node.blocks(tip.0)?, blocks);
+        node.stop()
+    }
+
+    #[test]
+    fn batched_rpc_results_bind_every_response_to_one_request() -> Result<()> {
+        let read = |a: &str, b: &str| batch_results::<u32>("heights", &format!("[{a},{b}]"), 2);
+        let a = r#"{"jsonrpc":"2.0","id":"0","result":12}"#;
+        let b = r#"{"jsonrpc":"2.0","id":"1","result":13}"#;
+        assert_eq!(read(b, a)?, vec![12, 13]);
+        assert!(batch_results::<u32>("heights", &format!("[{a}]"), 2).is_err());
+        assert!(batch_results::<u32>("heights", "[]", 0).is_err());
+        for bad in [
+            a,
+            r#"{"jsonrpc":"2.0","id":"01","result":13}"#,
+            r#"{"jsonrpc":"2.0","id":"2","result":13}"#,
+            r#"{"jsonrpc":"1.0","id":"1","result":13}"#,
+            r#"{"jsonrpc":"2.0","id":"1","error":{"code":-1,"message":"failed"}}"#,
+            r#"{"jsonrpc":"2.0","id":"1"}"#,
+        ] {
+            assert!(read(a, bad).is_err());
         }
         Ok(())
     }

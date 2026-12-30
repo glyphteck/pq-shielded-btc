@@ -936,6 +936,72 @@ def check_research_input(tx, pos, source):
         raise ValueError("research witness differs from funded output")
 
 
+class InboxReport(NamedTuple):
+    payments: tuple[int, ...]
+    change: int
+    collected: int
+    waiting: int
+    encrypted_bytes: int
+    vbytes: int
+    fees: int
+
+
+def inbox_report(rows):
+    """Check the public address trial, inferring change only from the later spends."""
+    (paid, parent, _), *spends = rows
+    payouts, statement = parent.vout[:-1], parent.vout[-1]
+    scripts = [out.scriptPubKey for out in payouts]
+    if (not 1 <= len(spends) <= 32 or len(payouts) != len(spends) + 1
+            or any(not is_p2wsh(out) or out.nValue <= 0 for out in payouts)
+            or scripts != sorted(set(scripts))):
+        raise ValueError("unexpected address payment")
+    op, raw = CScript(statement.scriptPubKey)
+    width = CAPSULE + 24 + 16 + 4 + 1 + 8 * 32
+    if (op != OP_RETURN or statement.nValue or not isinstance(raw, bytes)
+            or len(raw) != width * len(spends)
+            or CScript([op, raw]) != statement.scriptPubKey):
+        raise ValueError("wrong statement encoding")
+    frames = [raw[i:i + width] for i in range(0, len(raw), width)]
+    if frames != sorted(set(frames)):
+        raise ValueError("duplicate or unordered statement")
+    available = dict(enumerate(payouts))
+    totals = []
+    collected = 0
+    end = spends[0][0]
+    for height, tx, _ in spends:
+        point = tx.vin[0].prevout
+        if (height <= paid or height != end or point.hash != parent.txid_int
+                or point.n not in available or len(tx.vout) != 1 or not is_p2wsh(tx.vout[0])
+                or tx.vout[0].scriptPubKey in scripts):
+            raise ValueError("collection does not spend a separate payout")
+        scripts.append(tx.vout[0].scriptPubKey)
+        totals.append(available.pop(point.n).nValue)
+        collected += tx.vout[0].nValue
+    change, = available.values()
+    return InboxReport(tuple(sorted(totals)), change.nValue, collected, end - paid - 1, len(raw),
+                       sum(tx.get_vsize() for _, tx, _ in rows), sum(fee for _, _, fee in rows))
+
+
+def block_report(blocks):
+    """Select the payment rules from the actual previous outputs."""
+    kinds = set()
+
+    def check(tx, pos, source):
+        stock = is_p2wsh(source)
+        kinds.add(stock)
+        if stock:
+            check_stock_input(tx, pos, source)
+            if len(tx.vin) != 1 or len(tx.wit.vtxinwit[pos].scriptWitness.stack) != 50:
+                raise ValueError("expected a one-use stock output")
+        else:
+            check_research_input(tx, pos, source)
+
+    _, rows = history(blocks, {}, check=check)
+    if len(kinds) != 1:
+        raise ValueError("empty or mixed payment recording")
+    return inbox_report(rows) if kinds == {True} else research_report(rows)
+
+
 class ResearchReport(NamedTuple):
     groups: dict[str, Counter]
     deposits: tuple[int, ...]
@@ -943,12 +1009,17 @@ class ResearchReport(NamedTuple):
     backing_sats: int
 
 
-def research_report(blocks):
+def research_report(rows):
     """Measure public transaction shapes, without assuming a count of private payments."""
     pins = {bytes.fromhex(value): name for name, value in recording("research/programs/images.json").items()}
-    _, rows = history(blocks, {}, check=check_research_input)
-    if not rows:
-        raise ValueError("missing research spends")
+    # Both pool programs create a v3 output with a personal change output.
+    # Only the subsequent spend reveals which pinned program was selected.
+    programs = {}
+    for _, tx, _ in rows:
+        for entry, witness in zip(tx.vin, tx.wit.vtxinwit, strict=True):
+            stack = witness.scriptWitness.stack
+            if len(stack) == 4:
+                programs[entry.prevout.hash, entry.prevout.n] = pins.get(stack[0])
     key, state, data = b"\x52\x20", b"\x53\x20", bytes([OP_RETURN])
     openings = {
         (key,): ("personal spend", None),
@@ -959,6 +1030,7 @@ def research_report(blocks):
         ("pool", 0, (3, 4), (state, key)): "pool deposit",
         ("pool", 1, (4,), (state,)): "internal pool update",
         ("pool", 1, (4,), (state, key)): "pool withdrawal",
+        ("pool", 1, (4,), (key,)): "pool withdrawal",
         ("split", 0, (4,), (state,)): "split issuance",
         ("split", 1, (4,), (state, key)): "split redemption",
         ("split", 1, (4,), (key,)): "split redemption",
@@ -975,6 +1047,10 @@ def research_report(blocks):
                         for o in tx.vout)
         if shape == (3,):
             stage, program = openings.get(outputs, (None, None))
+            if program == "pool":
+                program = programs.get((tx.txid_int, 0))
+                if program not in ("pool", "rolling"):
+                    raise ValueError("unrevealed or unknown pool program")
             if program in live:
                 raise ValueError("repeated program opening")
         elif shape in ((4,), (3, 4)):
@@ -983,13 +1059,16 @@ def research_report(blocks):
             source = tx.vin[-1].prevout
             if live.pop(program, None) != (source.hash, source.n):
                 raise ValueError("unexpected program or state outpoint")
-            stage = updates.get((program, event[0], shape, outputs))
+            family = "pool" if program == "rolling" else program
+            stage = updates.get((family, event[0], shape, outputs))
         else:
             raise ValueError("unexpected research witness layout")
         if not stage:
             raise ValueError(f"unknown program transaction at {height}")
-        if program == "pool":
-            after = tx.vout[0].nValue
+        if program in ("pool", "rolling"):
+            after = tx.vout[0].nValue if outputs[0] == state else 0
+            if outputs[0] == state and after <= 0:
+                raise ValueError("empty pool successor")
             if stage in ("pool opening", "pool deposit"):
                 if after <= backing:
                     raise ValueError("deposit did not increase backing")
@@ -997,11 +1076,11 @@ def research_report(blocks):
             else:
                 payout = 0
                 if stage == "pool withdrawal":
-                    payout = tx.vout[1].nValue
+                    payout = tx.vout[-1].nValue
                     if payout <= 0:
                         raise ValueError("empty pool withdrawal")
                     withdrawals.append(payout)
-                if after <= 0 or backing != after + fee + payout:
+                if backing != after + fee + payout:
                     raise ValueError("pool balance does not reconcile")
             backing = after
         if outputs[0] == state:
@@ -1014,8 +1093,15 @@ def research_report(blocks):
     return ResearchReport(groups, tuple(deposits), tuple(withdrawals), backing)
 
 
-def show_research(blocks):
-    report = research_report(blocks)
+def show_blocks(blocks):
+    report = block_report(blocks)
+    if isinstance(report, InboxReport):
+        print(f"stock address payment | {len(blocks)} blocks | signatures and itemization unchecked")
+        print(f"outputs spent after {report.waiting} intervening blocks (sats) | {list(report.payments)}")
+        print(f"remaining output | {report.change:,} sats | collected | {report.collected:,} sats")
+        print(f"encrypted statements | {report.encrypted_bytes:,} bytes")
+        print(f"total | {1 + len(report.payments)} tx, {report.vbytes:,} vB, {report.fees:,} miner sats")
+        return
     groups = report.groups
     print(f"research recording | {len(blocks)} blocks | signature and proof validity unchecked")
     if report.deposits:
@@ -1138,7 +1224,7 @@ if __name__ == "__main__":
         print(f"recording SHA-256 | {sha256(raw).hexdigest()}")
         data = json.loads(raw)
         if set(data) == {"blocks"}:
-            show_research(data["blocks"])
+            show_blocks(data["blocks"])
         elif "blocks" in data:
             stock(data)
         else:

@@ -17,6 +17,88 @@ fn expect_effect(machine: &mut Machine, response: Option<Value>, method: &str) -
 }
 
 #[test]
+fn savings_is_explicit_and_reuses_the_first_committed_wallet_across_races() {
+    let mut state = manifest();
+    state["wallets"]["w"]["name"] = "savings".into();
+    let mut lookup = Machine::new("savingsWallet".into(), json!({"create":false}));
+    expect_effect(&mut lookup, None, "read");
+    assert_eq!(
+        expect_effect(&mut lookup, Some(state.clone()), "done")["value"],
+        Value::Null
+    );
+
+    let candidate = |seed: &str| {
+        let mut cmd = Machine::new("savingsWallet".into(), json!({"create":true}));
+        expect_effect(&mut cmd, None, "randomHex");
+        expect_effect(&mut cmd, Some(json!(seed.repeat(32))), "randomHex");
+        expect_effect(&mut cmd, Some(json!("1".repeat(32))), "now");
+        expect_effect(&mut cmd, Some(json!(2123)), "update");
+        cmd
+    };
+    let mut winner = candidate("a");
+    let mut other = candidate("b");
+    let saved = winner.mutate(state.clone()).unwrap();
+    let losing = other.mutate(state).unwrap();
+    assert_ne!(losing, saved);
+    assert_eq!(other.mutate(saved.clone()).unwrap(), saved);
+    let first = expect_effect(&mut winner, Some(saved.clone()), "done")["value"].clone();
+    assert_eq!(first["id"], format!("bitcoin-{}", "a".repeat(32)));
+    assert_eq!(first["purpose"], "savings");
+    assert!(first.get("entropy").is_none());
+    assert_eq!(
+        expect_effect(&mut other, Some(saved.clone()), "done")["value"],
+        first
+    );
+    let mut reopened = Machine::new("savingsWallet".into(), json!({}));
+    expect_effect(&mut reopened, None, "read");
+    assert_eq!(
+        expect_effect(&mut reopened, Some(saved.clone()), "done")["value"],
+        first
+    );
+    let mut ambiguous = saved;
+    ambiguous["wallets"]["w"]["purpose"] = "savings".into();
+    let mut denied = Machine::new("savingsWallet".into(), json!({}));
+    expect_effect(&mut denied, None, "read");
+    assert_eq!(
+        denied.next(Some(ambiguous)).unwrap_err().code(),
+        Some("bitcoin/wallet")
+    );
+}
+
+#[test]
+fn scoped_journal_rejects_other_wallets_kinds_and_networks_before_chain_or_signature() {
+    let id = "3".repeat(32);
+    let chain = identity("REGTEST");
+    let mut state = manifest();
+    state["wallets"]["w"]["chains"]["REGTEST"] = chain.clone();
+    state["operations"][&id] = json!({"id":id,"walletId":"w","network":"REGTEST","state":"prepared","kind":"payment",
+        "review":{"uid":"user","operationId":id,"walletId":"w","network":"REGTEST","chain":chain,"inputs":[]}});
+    for (wallet, network, kind, error) in [
+        ("elsewhere", "REGTEST", "payment", "bitcoin/wallet"),
+        ("w", "MAINNET", "payment", "bitcoin/network"),
+        ("w", "REGTEST", "publication", "bitcoin/wallet"),
+    ] {
+        state["operations"][&id]["kind"] = kind.into();
+        let input = json!({"uid":"user","network":network,"walletId":wallet,"operationId":id,
+            "review":state["operations"][&id]["review"]});
+        for action in ["sendPayment", "operation", "resume"] {
+            let mut command = Machine::new(action.into(), input.clone());
+            expect_effect(&mut command, None, "read");
+            assert_eq!(
+                command.next(Some(state.clone())).unwrap_err().code(),
+                Some(error)
+            );
+        }
+        let mut cancel = Machine::new("cancelOperation".into(), input);
+        expect_effect(&mut cancel, None, "update");
+        assert_eq!(
+            cancel.mutate(state.clone()).unwrap_err().code(),
+            Some(error)
+        );
+    }
+}
+
+#[test]
 fn address_retries_use_the_winning_index_and_preserve_other_networks() {
     let mut command = Machine::new(
         "address".into(),

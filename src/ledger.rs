@@ -10,23 +10,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bitcoin::{OutPoint, consensus::serialize};
-use sha2::{Digest as _, Sha256};
+pub use glyphteck_invoice::hash_domain;
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BATCH_SPENDS: usize = statement::MAX_LEAVES;
-
-pub fn hash_domain(tag: &[u8], parts: &[&[u8]]) -> Hash {
-    let mut h = Sha256::new();
-    h.update(crate::STOCK_DOMAIN);
-    h.update(b"/");
-    h.update(tag);
-    for p in parts {
-        h.update((p.len() as u64).to_le_bytes());
-        h.update(p);
-    }
-    h.finalize().into()
-}
 
 /// A registered identity selects one decoder before native verification.
 /// The dense wire format shares verifier bytes with compact.

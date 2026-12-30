@@ -2,9 +2,11 @@
 //! instructions. Public replay follows state outpoints and verified events.
 pub use crate::chain::RATE;
 use crate::{
+    WalletWitness,
     chain::{Locked, PROOF_FEE, metadata, mine, owner_fee, state_fee},
     participant::{Account, Expected, Funding, Intent, Key},
     program::{Images, Programs},
+    wallet::{Wallet, witness::Update},
 };
 use anyhow::{Context, Result, ensure};
 use bitcoin::{Address, BlockHash, Network, Transaction};
@@ -15,7 +17,7 @@ use glyphteck_delivery::{
     tracking::TrackedBalance,
 };
 use glyphteck_payments::{
-    Delivery,
+    Delivery, Payment,
     pool::{self, Deposit, Pool},
     split::{self, Split},
 };
@@ -74,6 +76,13 @@ pub(crate) struct Ledger {
     pub deliveries: Vec<Delivery>,
 }
 
+/// Local observer of authenticated public events. Discard this entire
+/// cursor when the node or selected checkpoint disagrees with the scan.
+struct Scan {
+    wallet: Wallet,
+    witness: Option<WalletWitness>,
+}
+
 impl Ledger {
     pub fn opening(image: Hash, coin: &Coin, tx: &Transaction) -> Result<Self> {
         let deposit: Deposit = metadata(tx)?;
@@ -106,12 +115,37 @@ impl Ledger {
     }
 
     pub fn apply(&mut self, tx: &Transaction, extra: Option<&Coin>) -> Result<pool::Event> {
+        self.follow(tx, extra, None)
+    }
+
+    fn follow(
+        &mut self,
+        tx: &Transaction,
+        extra: Option<&Coin>,
+        observer: Option<&mut Scan>,
+    ) -> Result<pool::Event> {
         let (next, event) = self.tip.read(tx, extra)?;
+        let next = next.context("expected remaining pool balance")?;
+        if let Some(scan) = observer {
+            let old = scan.witness.as_ref().context("missing wallet checkpoint")?;
+            scan.witness = Some(old.advance(
+                &scan.wallet,
+                Update {
+                    paths: self.tip.state.update_paths(&event),
+                    event: &event,
+                    balance: self.tip.coin.sats(),
+                    funding: extra.map(Coin::sats),
+                    fee: state_fee(extra.is_some()),
+                    image: self.tip.image,
+                    next: next.state.root(),
+                },
+            )?);
+        }
         match &event {
             pool::Event::Deposit(d) => self.deliveries.push(d.delivery()),
             pool::Event::Spend { notes, .. } => self.deliveries.extend(notes.iter().cloned()),
         }
-        self.tip = next.context("expected remaining pool balance")?;
+        self.tip = next;
         Ok(event)
     }
 
@@ -298,6 +332,31 @@ impl Round {
         let history = Self::checked(blocks)?;
         ensure!(history.point()? == (height, tip), "wrong pool checkpoint");
         Ok(VerifiedPool(history.pool.context("missing pool")?))
+    }
+
+    /// Restore only the unspent notes and membership paths of one wallet.
+    /// The validating node still needs the blocks. The selected block hash
+    /// is supplied independently, never learned from the file being checked.
+    pub fn wallet_at(&self, height: u32, tip: BlockHash, owner: &Backup) -> Result<WalletWitness> {
+        let blocks = self
+            .blocks
+            .get(..height as usize)
+            .context("height beyond recording")?;
+        let mut scan = Scan {
+            wallet: Wallet::recover(owner)?,
+            witness: None,
+        };
+        let node = Node::import(Engine::Proof, blocks)?;
+        let history = History::observe(&node, blocks, Some(&mut scan))?;
+        node.stop()?;
+        ensure!(history.point()? == (height, tip), "wrong wallet checkpoint");
+        let witness = scan.witness.context("missing wallet checkpoint")?;
+        let pool = history.pool.context("missing pool")?;
+        ensure!(
+            witness.root() == pool.tip.state.root(),
+            "incomplete wallet scan"
+        );
+        Ok(witness)
     }
 
     /// Verify once for any number of local history and balance checks.

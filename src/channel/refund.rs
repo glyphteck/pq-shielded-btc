@@ -130,7 +130,7 @@ impl RefundTicket {
         Ok((ticket, bytes))
     }
 
-    fn open(&self, bytes: &[u8]) -> Result<(Coin, Transaction)> {
+    pub(super) fn open(&self, bytes: &[u8]) -> Result<(Coin, Transaction)> {
         ensure!(
             bytes.len() <= Self::LIMIT && Self::digest(bytes) == *self,
             "wrong refund ticket"

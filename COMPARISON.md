@@ -9,8 +9,11 @@ first decide what the recipient should be able to do if the other parties disapp
 | recover your own deposits without sending yourself a ciphertext | choose [derived deposits](src/wallet.rs) | recipient prepares an invoice from a viewing secret. public amount, commitment and random salt are enough to recover it with the secret |
 | minimize publication while keeping the same wallet checks | [detached proofs or commitments](src/availability.rs) | additional data must be retrieved and verified before crediting. these are payment experiments, with no funded closing protocol |
 | collect without further signatures from a payer | [one-way channels](src/channel.rs) | prefund the capacity, protect the largest signed claim and confirm before the refund deadline. intermediate locks use ECDSA |
+| check and close a batch after the sender goes offline | [sealed invoice](#what-if-the-payer-leaves-before-the-receiver-checks-the-payment) | the receiver verifies the private proofs from a delivered packet. the final payout is public and has to beat the refund |
+| stay offline without a refund deadline | [one-use addresses](#what-if-the-recipient-may-stay-offline-indefinitely) | no payment proof or separate packet. each bitcoin amount is public. keep the one-use payout keys and their signing records |
 | let recipients publish their own payout path | [pre-signed splits](src/channel/fanout.rs) | everyone signs first. a flat close reveals all payouts. grouped and binary paths can defer other payouts |
-| keep private balances open and withdraw with a proof | [research pool](research/README.md) | requires new bitcoin rules and an up-to-date proof against the current pool coin |
+| receive a private balance while offline and withdraw alone | [direct research payment](research/README.md#independent-payments) | requires new bitcoin rules. the sender confirms the payment. recover from a seed and validated blocks, then prove the withdrawal locally |
+| choose when to settle a private offer after the sender leaves | [sealed research offer](research/README.md#independent-payments) | same new rules. keep the packet and prove settlement against the current pool coin. until then the sender can still spend the note |
 
 ## eight transfers on stock bitcoin
 
@@ -133,6 +136,94 @@ the [optional node](research/README.md#replay-the-smaller-pools) lets a recipien
 
 the full cost includes opening the pool and spending the public withdrawal once. the wallet budgets 136,000 sats for each proof in these plans. at exactly 2 sat/vB, the same transactions would cost 252,314 and 604,340 sats respectively. the difference comes from reserving room for each proof before it is made. those payments require the experimental rules. the [stock measurements](#eight-transfers-on-stock-bitcoin) cover a different set of operations.
 
+### can a holder spend again after someone else withdraws?
+
+the [direct plan](research/tests/rounds/independent-direct.json) starts with a 3,136,000 sat deposit. the transfer costs 136,000 sats and delivers private notes of 1,400,000 and 1,600,000 sats. both recipients are offline. the three visits below happen after the sender leaves and 24 empty blocks pass.
+
+| private test instructions | starting balance | public withdrawal | proof fee | private change |
+| --- | ---: | ---: | ---: | ---: |
+| second wallet | 1,600,000 | 500,000 | 136,000 | 964,000 |
+| first wallet | 1,400,000 | 500,000 | 136,000 | 764,000 |
+| second wallet returns | 964,000 | 500,000 | 136,000 | 328,000 |
+
+each visit starts from the original seed and validated blocks. a new process rediscovers the payout and signs a separate personal spend. the third visit spends the change from the first, with another owner’s withdrawal in between. the two private remainders add up to the 1,092,000 sats still backing the pool. the final recovery check prepares another withdrawal for each remaining note without proving or submitting it.
+
+the public history reveals the opening, fees, withdrawals, later personal spends and remaining pool balance. the private instructions identify the returning owner. three equal withdrawals alone cannot establish that three different people participated. this experiment uses a single test driver that knows every instruction.
+
+### can the final holder spend after the pool closes?
+
+yes, on the research node. the [closing plan](research/tests/rounds/independent-close.json) uses the same two payments. this time each recipient takes everything in one visit. the first withdraws 1,264,000 sats and spends that payout. the second withdraws 1,464,000 sats, leaving only a personal output. a fresh wallet rediscovers that payout from the seed and confirmed history, then spends it without the sender or the first recipient. a fresh node disconnects the last two blocks, verifies the restored pool and first collection, then restores the original tip.
+
+**the full exit exposes more.** given that these were complete exits of one note each, the public amounts plus their 136,000 sat withdrawal fees give the two private amounts exactly. partial withdrawals leave a remainder that could belong to different people. the chain alone does not tell us how many separate people used these test wallets.
+
+### can the sender leave before confirmation?
+
+in the [sealed plan](research/tests/rounds/independent.json), two owners each deposit 3,000,000 sats. they separately authorize payments of 900,000 and 1,100,000 sats from the same confirmed pool state. each delivers a 402,536-byte encrypted packet. the recipient has to settle each packet before relying on it. the owner could still spend the note first.
+
+both senders stop before the receiver begins. at height 129 the first authorization settles. at 130 the recipient proves that the second authorization belongs to an earlier root in the same history. current spend markers allow it to settle once. the recipient then recovers both notes, withdraws 1,864,000 sats and collects 1,860,894. sender change totaling 3,728,000 remains in the pool.
+
+the payment authorizations can be prepared independently. making them final still takes successive spends of one shared coin. a transaction that loses a race for that coin needs a new proof against the new state. a historical authorization survives only while its root is on the chosen branch and its inputs remain unspent.
+
+### what did each history cost?
+
+these [public block files](research/README.md#check-an-existing-payment) cover different histories. the totals include opening the pool, funding it, transferring, withdrawing and spending each payout once. the public withdrawal is the amount before that personal spend. the fee column counts each miner fee once, including fees paid outside the pool. the two private authorizations in the sealed run never appear on chain.
+
+| recording | transactions | public withdrawals in sats | collected in sats | left in pool in sats | total vB | miner fees in sats |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [direct with change](research/fixtures/independent-direct.json) | 8 | 3 × 500,000 | 1,490,682 | 1,092,000 | 246,711 | 567,736 |
+| [direct with full exits](research/fixtures/independent-close.json) | 6 | 1,264,000 + 1,464,000 | 2,721,788 | 0 | 186,391 | 428,630 |
+| [onward payment and withdrawal](research/fixtures/independent-forward.json) | 10 | 500,000 + 264,000 + 1,464,000 + 228,000 | 2,443,576 | 0 | 306,945 | 706,842 |
+| [sealed offers](research/fixtures/independent-sealed.json) | 6 | 1,864,000 | 1,860,894 | 3,728,000 | 243,645 | 564,524 |
+
+the direct payment with change and the sealed run each publish four proofs totaling 892,184 bytes. the sealed run needs fewer personal spends, but the recipient proves two settlements before withdrawing. comparing only total fees would miss that work. the full exit publishes three proofs totaling 669,138 bytes. these are different uses of the pool, so dividing each total by two would give a misleading price per payment.
+
+### when can one proof cover two instructions?
+
+a holder who already wants to withdraw can also pay one offline recipient. the [wallet](research/src/independent/settlement.rs) uses the two encrypted slots for the invoice and exact change. the public payout belongs to the holder. once the [recipient supplies an invoice](research/tests/rounds/independent-forward.json), they can go offline. the holder spends alone. the recipient can associate that particular payment with the public payout. keeping the actions separate avoids that direct association, though timing can still link them.
+
+the [host comparison](research/tests/rounds/independent.rs) starts both paths with the same payments. one holder spends 1,400,000 sats, sends 400,000 privately and withdraws 500,000 publicly. all three holders later exit. the opening and four personal spends are identical in cost. the full exits deliberately test recovery. anyone who can identify the new recipient's entire 264,000 sat withdrawal and knows the 136,000 sat fee can infer their original payment.
+
+| instructions | public proof requests over the whole history | private change in sats | last gross withdrawal in sats | total fees in sats |
+| --- | ---: | ---: | ---: | ---: |
+| pay, then withdraw · quoted | 6 | 228,000 | 92,000 | 842,842 |
+| pay and withdraw together · measured | 5 | 364,000 | 228,000 | 706,842 |
+
+**one less proof saved 136,000 sats against the separate quote.** only the [combined history](research/fixtures/independent-forward.json) was mined. at block 128 the holder paid the offline recipient and withdrew in one 58,724 vB transaction. the recipient recovered the note, withdrew at 130 and collected 260,894 sats at 131. the other holder exited next. the payer restored the 364,000 sat change from a seed and confirmed blocks, closed the pool at 134 and collected 224,894 sats at 135. a fresh node rolled back the last two blocks and restored the same tip.
+
+the [fee rule](research/src/chain.rs) charges for 68,000 vB per update before the receipt exists. the five receipts totaled 1,115,230 bytes. at 2 sats/vB the ten transactions would cost 613,890 sats by size, 92,952 below the fees paid. combining avoids a separate 11,182-byte event and its proof while keeping the usual 11,222-byte withdrawal event. a comparable [separate payment](research/fixtures/independent-direct.json) cost 58,671 vB. the live pool still has one shared output. other holders' sealed offers still require separate settlements.
+
+### what does the light client do?
+
+the [isolated observer](research/examples/independent-scan.rs) received a stream of public transactions and update paths. it checked signatures, proofs and balances, saved a checkpoint after the opening, restored it and checked the final output. it had no wallet notes in these runs. for an open pool, its 73 retained path bytes exclude the keys, openings, backing coin, root history, payout history and code. the process had no node, private payment plan or full validator index. the parent driver still used a full node to supply the stream and select the endpoint. framed bytes cover opening and update messages. the restart and final checkpoint messages, network traffic and chain synchronization are outside that count. wallet time excludes checkpoint restoration.
+
+| recording | public transactions checked by observer | framed bytes | update paths included | wallet checks | observer peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| direct with change | 5 | 950,183 | 628 bytes | 114.222 ms | 5,004 KiB |
+| direct with full exits | 4 | 715,514 | 495 bytes | 109.174 ms | 5,072 KiB |
+| onward payment and withdrawal | 6 | 1,185,332 | 1,327 bytes | 274.384 ms | 5,076 KiB |
+| sealed offers | 5 | 950,413 | 616 bytes | 136.271 ms | 5,008 KiB |
+
+after the final withdrawal the observer keeps no note path. output zero of the final pool transaction is the personal payout, even after the owner spends it. the checkpoint identifies a point in history. wallet software must separately check that a payout remains unspent.
+
+the [owner](research/src/independent/trial.rs) actually receiving money has additional work. direct recovery took 8.145–9.237 s per visit including a fresh node. its single live note used 214–246 path bytes. the sealed recipient recovered two notes with 321 path bytes in 9.624 s including the node. the direct wallet’s optional encrypted checkpoints took 611–811 bytes. the last one included two prior payouts. a checkpoint still needs a verified starting point and a current endpoint.
+
+### what takes time?
+
+the [proof measurements](research/examples/measure.rs) use existing public receipts. the median is over five checks per receipt on linux x86-64. proving and verifying are separate operations. the creation time includes funding, private work, local mining, restarts and rollback. peak RSS is the maximum for a process during creation. the direct and sealed runs used a single prover thread. these small regtest histories give no phone or mainnet sync benchmark.
+
+| recording | private proofs | public proofs | time proving | wall time for creation | peak RSS | median verification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| direct with change | 0 | 4 | 9,636.30 s | 9,770.355 s | 1,502,092 KiB | 27.748 ms |
+| direct with full exits | 0 | 3 | 4,144.66 s | 1,743.767 s resumed | 1.44 GiB resumed | 28.897 ms |
+| onward payment and withdrawal | 0 | 5 | 6,581.61 s | 6,725.991 s | 1,515,704 KiB prover | unmeasured |
+| sealed offers | 2 | 4 | 13,177.44 s | 13,280.153 s | 1,502,768 KiB | 25.299 ms |
+
+**the onward payment ran without interruption.** one prover used four threads. the first payment took 1,287.81 s, the combined spend took 1,386.42 s and the three remaining exits took 1,529.63, 1,617.49 and 760.26 s. each wallet recovery including a fresh node took 8.331–10.169 s. separate public replay with rollback took 12.874 s.
+
+**the full exit ran across interruptions.** the driver reused the transfer already proved in 2,487.47 s on one thread. the two withdrawals finished in 1,046.09 s and 611.10 s with four threads, one prover at a time. the proof total includes the three completed proofs. the resumed wall time and memory cover only the successful continuation. neither figure includes the lost work from two sessions that stopped during the first withdrawal. these times do not measure a speedup on an identical workload.
+
+each receipt took 223,046 bytes. on the direct run proving took 2,151.56 s for the payment and 2,404.80, 2,489.24 and 2,590.70 s for withdrawals. the sealed run needed a 1,201.54 s deposit proof, 1,686.17 and 1,653.60 s for the private authorizations, 2,705.63 and 3,050.82 s for the settlements and 2,879.68 s for the withdrawal. the public control ID distinguishes the two composed settlements (`resolve.zkr`) from the other proofs (`join.zkr`). equal receipt size alone does not hide that difference.
+
 ## independent exit experiments
 
 the [one-way trial](tests/rounds/channel.rs) makes eight successive payments to the same payee. a single complete claim covers them all. the [separate-lock trial](fixtures/independent.json) opens several channels in one transaction. a missing payee cannot hold up another. the [split trial](tests/rounds/fanout.rs) closes a different private ledger with an agreement over every destination. the [conditional trial](tests/rounds/swap.rs) exercises both redemption and refund of two linked bitcoin contracts.
@@ -142,6 +233,54 @@ the conditional exchange also tests a lost connection. the payer reopens the ori
 the [shared funding trial](tests/rounds/shared.rs) uses the same [eight payment instructions](tests/rounds/eight) as the ordinary joint plan. each contributor locks principal plus a share of the common fees. the contributors can recover individually on timeout. after everyone signs, one payee can publish the shared spend and its own subgroup using a [watcher](src/channel/exit.rs). the remaining group can wait once the shared spend confirms. the private proofs stay with the participants. public replay verifies the bitcoin paths and amounts only.
 
 these are alternative funding agreements. no experiment makes a private note in the ordinary joint round independently redeemable before authorization. a complete claim, the time left to confirm it, expiry recovery and the [backup assumptions](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin) matter more than the smallest fee.
+
+### what if the payer leaves before the receiver checks the payment?
+
+the [sealed invoice](REPRODUCING.md#what-if-the-sender-disconnects) gives the recipient all cumulative offers but asks for exactly one recipient signature. the [sample instructions](tests/rounds/offline.json) combine two payments into a 40,000 sat claim. the recipient checked both after the sender stopped. the [public blocks](fixtures/offline.json) show the combined payout and the payer’s 20,000 sat return.
+
+| step | measured result on disconnected core 32.1 |
+| --- | ---: |
+| prepare and seal both offers after funding | 28.868 s, 801,128 bytes |
+| decrypt and verify after the sender exited | 2.427 s |
+| restore and check a signed claim without a node | 0.871 ms, 142-byte receipt and 1,696-byte encrypted package |
+| funding | 1,120 vB, 2,240 sats |
+| public claim | 246 vB, 494 sats |
+| later spend | 1,077 vB, 2,154 sats |
+| complete collection, including funding | 2,443 vB, 4,888 sats |
+| alternative refund, including funding | 1,261 vB, 2,524 sats |
+
+the recipient collected 37,846 sats after the personal spend. the other branch returned 60,210 sats to the sender at the first eligible block, 12 blocks after funding. replay checked both rollbacks. the offline recovery time covers reviewing the saved claim alone. the recipient still has to check the active branch, confirm before the refund and protect its separate payout key and one-use record. the channel itself uses conventional signatures.
+
+on december 28 the one-time funding and collection signatures took 689.1 s and 509.4 s respectively. creating the recording took 1,303.758 s with a peak process RSS of 1,307,568 KiB. this linux run used an already built binary. replaying both public branches with the updated reader took 41.077 s and reached 56,104 KiB peak process RSS.
+
+### what if the recipient may stay offline indefinitely?
+
+a [one-use address](REPRODUCING.md#what-if-the-sender-disconnects) gives the recipient a confirmed bitcoin output. there is no channel, refund window or separate proof to retrieve. **each bitcoin amount is public.** an encrypted statement explains what one output pays for. its line items cannot be spent separately.
+
+the [plan](tests/rounds/inbox.json) pays one person 80,000 sats and another 40,000 sats. the [public blocks](fixtures/inbox.json) show three equal outputs of 40,000 sats, change and three encrypted statements of 1,389 bytes each. the payment omits the grouping by person. the sender, the test plan and later spending can reveal it. in particular, confirming all three separate spends in the final block identifies the remaining change.
+
+on december 28 both recipients came back after 24 empty blocks on disconnected core 32.1. they recovered from their own backups. the three separate spends and initial payment took **8,619 vB and 17,238 sats** in total. independent replay restored the original tip after disconnecting the collection block and then after removing the payment and all its successors. the recipients collected 113,538 sats.
+
+| step | size | miner fees | time in the one-time signer |
+| --- | ---: | ---: | ---: |
+| payment with all statements | 5,388 vB | 10,776 sats | 886.1 s |
+| three separate spends | 3,231 vB | 6,462 sats | 1,476.6 s, 152.5 s and 982.0 s |
+
+the complete run took 3,548.305 s on linux with a peak process RSS of 59,092 KiB, excluding compilation. signing time varied widely. the full public replay, including a fresh node and both rollbacks, took 13.060 s with a peak process RSS of 58,824 KiB.
+
+#### which blocks does a recipient need?
+
+the [archive scan](examples/inbox-scan.rs) uses the confirmed prefix just before collection. it knows the payout scripts and validated checkpoints. all three policies read 126 headers and filters totaling 10,222 bytes before framing. one pass finds payouts and later spends. the second verifies the source coins. here the same payment block also spends the source, so both passes request it. the table counts the block bytes separately from the headers and filters.
+
+| archive requests | block reads | block bytes | distinct blocks | block bytes with a cache | local scan |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| one block at a time | 3 | 17,382 | 2 | 8,821 | 2.564 ms |
+| pages of 16 blocks | 48 | 27,597 | 32 | 15,631 | 2.407 ms |
+| read every block twice | 252 | 73,938 | 126 | 36,969 | 2.825 ms |
+
+all policies recovered the same three unspent outputs and found none after collection. the full scan also requested exactly the same blocks in the same order for an unrelated script. selective requests tell a remote archive which blocks interested the client. a small page limits that disclosure to a range only when the entire page is fetched. none of these checks hides network timing.
+
+these are single linux measurements on small synthetic regtest blocks with core stopped and the archive in memory. they exclude header and filter acquisition, checkpoint validation, statement decryption and signing. checking one script through local core RPC during replay took 764–765 ms. the [reader](src/inbox.rs) rejected a mismatched checkpoint before requesting any blocks and rejected both an incorrect response and a withheld funding block. [reproduce the scan](REPRODUCING.md#what-if-the-sender-disconnects)
 
 ### what happens when one participant disappears?
 

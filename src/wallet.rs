@@ -32,6 +32,7 @@ fn fill_random(dst: &mut [u8]) {
 }
 
 /// An invoice contains the recipient's public material and the sender's optional attachment.
+#[derive(Clone)]
 pub struct Delivery<'a> {
     pub(crate) owner: Digest,
     pub(crate) ek: ColdEncapKey,
@@ -220,6 +221,22 @@ impl Wallet {
         Self { seed }
     }
 
+    /// Each one-use bitcoin script gets its own receiving identity. Sharing
+    /// two invoices must not expose a common note owner or ML-KEM key.
+    /// This derives only note and delivery material, never the one-use
+    /// bitcoin signer or its live decision.
+    pub(crate) fn for_payout(&self, payout: [u8; 32]) -> Self {
+        let label = [b"one-use-payout/v1\0".as_slice(), &payout].concat();
+        Self::restore(self.derive(&label))
+    }
+
+    /// A saved, signed close can be broadcast. Never encrypt it to a
+    /// delivery key that a scanner may receive.
+    pub(crate) fn close_key(&self, payout: [u8; 32]) -> ColdDecapKey {
+        let label = [b"approved-close/v1\0".as_slice(), &payout].concat();
+        cold_decap_key_from_seed(*self.derive(&label))
+    }
+
     pub(crate) fn from_backup(saved: &crate::memo::recovery::Backup) -> Result<Self> {
         let raw = saved.reopen()?.recover()?;
         Ok(Self::restore(Zeroizing::new(raw.as_slice().try_into()?)))
@@ -315,17 +332,21 @@ impl Wallet {
     /// Read note openings and attachments together. All ciphertexts come from
     /// the verified ledger. There is no separate message or opening service.
     pub fn scan(&self, ledger: &Ledger) -> Result<Inbox> {
-        self.read_notes(ledger, |nf| !ledger.is_spent(nf))
+        self.read_notes(ledger, |nf| Ok(!ledger.is_spent(nf)))
     }
 
-    fn read_notes(&self, ledger: &Ledger, include: impl Fn(&Digest) -> bool) -> Result<Inbox> {
+    fn read_notes(
+        &self,
+        ledger: &Ledger,
+        include: impl Fn(&Digest) -> Result<bool>,
+    ) -> Result<Inbox> {
         let sk = self.sk();
         let mut notes = Vec::new();
         let mut data = Vec::new();
         for received in self.incoming_view().history(ledger)? {
             let opening = received.opening;
             let (value, blinding) = (opening.value, opening.blinding);
-            if include(&nullifier(&received.commitment, &sk)) {
+            if include(&nullifier(&received.commitment, &sk))? {
                 if !opening.content_type.is_empty() {
                     data.push(opening);
                 }

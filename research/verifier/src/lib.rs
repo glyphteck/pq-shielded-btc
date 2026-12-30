@@ -15,10 +15,10 @@ use std::{panic::catch_unwind, slice};
 const HASH: &str = "poseidon2";
 const DEPTH: usize = 8;
 
-fn join_id() -> Option<Digest> {
+fn control(name: &str) -> Option<Digest> {
     POSEIDON2_CONTROL_IDS
         .iter()
-        .find_map(|(name, id)| (*name == "join.zkr").then_some(*id))
+        .find_map(|(label, id)| (*label == name).then_some(*id))
 }
 
 /// The pinned SDK's canonical Borsh layout for a pruned receipt. Bound all
@@ -41,13 +41,19 @@ fn receipt(bytes: &[u8]) -> Option<SuccinctReceipt<Unknown>> {
         return None;
     }
     let proof: SuccinctReceipt<Unknown> = borsh::from_slice(bytes).ok()?;
-    if proof.hashfn != HASH || proof.control_id != join_id()? {
+    // A joined execution or a completed receipt composition. Both must
+    // prove the exact unconditional claim below. Never accept a lift,
+    // an unresolved assumption or a prover-supplied control root.
+    if proof.hashfn != HASH
+        || (proof.control_id != control("join.zkr")? && proof.control_id != control("resolve.zkr")?)
+    {
         return None;
     }
     Some(proof)
 }
 
-fn recursive(image: Hash, journal: &[u8], bytes: &[u8]) -> Option<()> {
+/// Verify an authorization before providing it to a composing guest.
+pub fn recursive(image: Hash, journal: &[u8], bytes: &[u8]) -> Option<SuccinctReceipt<Unknown>> {
     let proof = receipt(bytes)?;
     let claim = ReceiptClaim::ok(Digest::from_bytes(image), journal.to_vec());
     // The SDK's Unknown claim is uninhabited. Only a pruned digest is representable.
@@ -55,11 +61,12 @@ fn recursive(image: Hash, journal: &[u8], bytes: &[u8]) -> Option<()> {
     if id != claim.digest() {
         return None;
     }
-    proof.verify_integrity().ok()
+    proof.verify_integrity().ok()?;
+    Some(proof)
 }
 
-/// Use this exact wire format in the local wallet and node. Require a join
-/// even for short executions so a lift program cannot disclose the segment size.
+/// Use the same two recursive control IDs in the local wallet and node.
+/// No lift may disclose the individual segment size.
 pub fn seal(proof: SuccinctReceipt<ReceiptClaim>, image: Hash, journal: &[u8]) -> Option<Vec<u8>> {
     let bytes = borsh::to_vec(&proof.into_unknown()).ok()?;
     recursive(image, journal, &bytes)?;
@@ -75,7 +82,7 @@ fn check(bytes: &[u8]) -> Option<()> {
     }
     let image = witness[0].try_into().ok()?;
     let ctx = Context::from_spend(&tx, &spent, image, &witness[1], &witness[2])?;
-    recursive(image, &ctx.journal(), &witness[3])
+    recursive(image, &ctx.journal(), &witness[3]).map(|_| ())
 }
 
 /// # Safety
@@ -93,7 +100,10 @@ pub unsafe extern "C" fn glyphteck_verify_proof(frame: *const u8, size: usize) -
 mod tests {
     use super::*;
     #[test]
-    fn join_is_in_the_pinned_sdk() {
-        assert!(risc0_zkvm::ALLOWED_CONTROL_IDS.contains(&join_id().unwrap()));
+    fn recursive_controls_are_in_the_pinned_sdk() {
+        for name in ["join.zkr", "resolve.zkr"] {
+            assert!(risc0_zkvm::ALLOWED_CONTROL_IDS.contains(&control(name).unwrap()));
+        }
+        assert_ne!(control("join.zkr"), control("resolve.zkr"));
     }
 }

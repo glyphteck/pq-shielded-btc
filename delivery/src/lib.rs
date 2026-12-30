@@ -159,6 +159,31 @@ fn decapsulate<'a>(dk: &ColdDecapKey, body: &'a [u8]) -> Option<(&'a [u8], Zeroi
     Some((frame, incoming_key(dk, ct)))
 }
 
+/// Protect an off-chain delivery for a particular invoice. Anyone with the
+/// public key can seal a message. Verify the signed contents after opening.
+pub fn seal_parcel(
+    ek: &ColdEncapKey,
+    invoice: &[u8; 32],
+    plain: Zeroizing<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    let (mut body, key) = encapsulate(ek);
+    body.extend(seal_bytes(&key, &parcel_context(invoice), plain)?);
+    Ok(body)
+}
+
+pub fn open_parcel(
+    dk: &ColdDecapKey,
+    invoice: &[u8; 32],
+    body: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    let (frame, key) = decapsulate(dk, body)?;
+    open(&key, &parcel_context(invoice), frame)
+}
+
+fn parcel_context(invoice: &[u8; 32]) -> Vec<u8> {
+    [b"glyphteck/shielded/parcel/v1\0".as_slice(), invoice].concat()
+}
+
 pub fn seal_note(
     ek: &ColdEncapKey,
     cm: &[u8; 32],

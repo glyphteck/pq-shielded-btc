@@ -235,7 +235,7 @@ fn closing_slots_follow_live_notes_instead_of_wallet_count() -> Result<()> {
 #[test]
 fn every_wallet_has_a_private_entry_in_each_window() -> Result<()> {
     use crate::{
-        payments::{Directory, Instructions, Invoice},
+        payments::{Directory, Instructions},
         wallet::Wallet,
     };
     for fixture in [
@@ -257,7 +257,7 @@ fn every_wallet_has_a_private_entry_in_each_window() -> Result<()> {
         let mut invoices = wallets
             .iter()
             .zip(&plan.wallets)
-            .map(|(w, spec)| Invoice::from_wallet(w, spec.deposit_sats))
+            .map(|(w, spec)| w.payment_invoice(spec.deposit_sats))
             .collect::<Vec<_>>();
         invoices.sort_by_key(|invoice| (std::cmp::Reverse(invoice.deposit_sats), invoice.owner));
         let mut directory = Directory { plan, invoices };

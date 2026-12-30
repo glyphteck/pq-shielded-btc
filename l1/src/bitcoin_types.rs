@@ -121,6 +121,8 @@ where
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Command {
     Wallets,
+    SavingsWallet,
+    Inventory,
     Address,
     Balance,
     Utxos,
@@ -200,7 +202,9 @@ pub(crate) enum Rule {
     ProviderIdentity,
     WireHeader,
     WireTransaction,
+    FundingOutputs,
     WirePackage,
+    ShieldedInvoice,
     Destination,
     TaprootOutput,
     InputCoinbase,

@@ -17,7 +17,7 @@ risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["disabl
 name = "glyphteck-proof-research"
 version = "0.1.0"
 edition = "2024"
-description = "Two shielded payment protocols on one disconnected Bitcoin Core research node"
+description = "Shielded payment protocols on a disconnected Bitcoin Core research node"
 publish = false
 license = "Apache-2.0"
 

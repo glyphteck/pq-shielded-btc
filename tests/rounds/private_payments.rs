@@ -5,7 +5,7 @@ use super::{Quote, Row, bind, distribution};
 use crate::{
     Plan,
     chain::Opening,
-    payments::{Directory, Instructions, Invoice, Payments},
+    payments::{Directory, Instructions, Payments},
     plan::Terms,
 };
 use glyphteck_delivery::recovery::Backup;
@@ -248,7 +248,7 @@ fn combine_accounts() -> Result<(Combined, Vec<Account>)> {
         invoices: wallets
             .iter()
             .zip(&plan.wallets)
-            .map(|(wallet, spec)| Invoice::from_wallet(wallet, spec.deposit_sats))
+            .map(|(wallet, spec)| wallet.payment_invoice(spec.deposit_sats))
             .collect(),
         plan,
     };
@@ -299,7 +299,8 @@ fn readiness_needs_no_proof_and_cannot_authorize_an_expired_window() -> Result<(
 #[test]
 #[ignore = "proves a multi-window payment and withdrawal history"]
 fn independent_orders_can_combine_unequal_receipts_and_exit() -> Result<()> {
-    use crate::joint::{WALLET_PACKET, real_submissions, unpack};
+    use crate::joint::{WALLET_PACKET, real_submissions};
+    use glyphteck_delivery::local::unpack;
     let (session, mut accounts) = combine_accounts()?;
     let terms = session.directory.plan.terms()?;
     let quote = Quote::new(terms)?;

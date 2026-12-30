@@ -4,6 +4,7 @@
 use crate::{
     bitcoin_machine::{Machine, Step},
     bitcoin_read::Failure,
+    bitcoin_types::Rule,
 };
 use serde_json::{json, Map, Number, Value};
 use wasm_bindgen::{prelude::*, JsCast};
@@ -171,10 +172,39 @@ impl BitcoinInventory {
         output(&self.0.mutate_at(read_value(state, 0, false)?, now as u64)?)
     }
 }
+// Bound the four strings in JS before copying them into wasm. Read each
+// property once. The typed rule owns field names and all invoice semantics.
+fn invoice_input(input: &JsValue) -> Result<Value, JsValue> {
+    let invalid = || JsValue::from(Failure::new("invalid invoice request"));
+    if !plain_object(input)? {
+        return Err(invalid());
+    }
+    let names = keys(input)?;
+    if names.length() != 4 {
+        return Err(invalid());
+    }
+    let string = |value: &JsValue| {
+        if !value.is_string()
+            || value.unchecked_ref::<JsString>().length() as usize
+                > 2 * crate::bitcoin_invoice::MAX_INVOICE_BYTES
+        {
+            return Err(invalid());
+        }
+        value.as_string().ok_or_else(invalid)
+    };
+    let mut fields = Map::new();
+    for key in names.iter() {
+        fields.insert(string(&key)?, string(&Reflect::get(input, &key)?)?.into());
+    }
+    Ok(Value::Object(fields))
+}
+
 #[wasm_bindgen]
 pub fn bitcoin_inventory_rule(command: &str, input: &JsValue) -> Result<JsValue, JsValue> {
-    output(&crate::bitcoin_inventory::rule(
-        command,
-        read_value(input, 0, false)?,
-    )?)
+    let rule = Rule::parse(command);
+    let value = match rule {
+        Rule::ShieldedInvoice => invoice_input(input)?,
+        _ => read_value(input, 0, false)?,
+    };
+    output(&crate::bitcoin_inventory::apply_rule(rule, value)?)
 }

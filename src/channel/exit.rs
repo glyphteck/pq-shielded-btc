@@ -33,6 +33,24 @@ pub(super) struct Route {
 }
 
 impl Route {
+    pub(super) fn single(
+        contract: &Contract,
+        source: &Coin,
+        policy: Policy,
+        tx: Transaction,
+    ) -> Result<Self> {
+        Ok(Self {
+            sources: vec![source.clone()],
+            refund_blocks: contract.refund_blocks,
+            policy,
+            payout: Coin::at(&tx, 0)?,
+            steps: vec![Step {
+                tx,
+                fee: contract.fee(false)?,
+            }],
+        })
+    }
+
     // Only the first transaction may combine independent deposits.
     // Derive every other source from the signed parent.
     fn child_source(&self, index: usize) -> Result<Coin> {
@@ -56,29 +74,38 @@ impl Route {
     }
 
     pub(super) fn exit(&self, node: &RegtestNode) -> Result<Exit> {
-        let tip = node.tip()?;
-        let exit = self.observe(node)?;
-        ensure!(node.tip()? == tip, "exit branch changed");
-        Ok(exit)
-    }
-
-    fn observe(&self, node: &RegtestNode) -> Result<Exit> {
-        if let Some(state) = OutputState::read(node, &self.payout)? {
-            return Ok(Exit {
+        use crate::joint::Policy as _;
+        node.with_pending(node.chain_tip()?, &[self.payout.point], |pending| {
+            if let Some(exit) = self.unconfirmed(node)? {
+                return Ok(exit);
+            }
+            let state = OutputState::observe(node, &self.payout, pending)?
+                .context("missing funding or payout")?;
+            Ok(Exit {
                 payout: self.payout.clone(),
                 confirmed: Some(state),
                 blocks_before_refund: None,
                 in_mempool: 0,
                 pending: Vec::new(),
-            });
-        }
+            })
+        })
+    }
+
+    // One confirmed unspent input rules out a confirmed payout on this
+    // signed path. Relay still requires every input of the selected suffix.
+    fn unconfirmed(&self, node: &RegtestNode) -> Result<Option<Exit>> {
         // A confirmed split removes every refund at once. A holder can
         // use just its descendants until a reorg restores the old deposits.
         for i in (0..self.steps.len()).rev() {
             let blocks_before_refund = if i == 0 {
-                let mut left = u32::MAX;
-                ensure!(!self.sources.is_empty(), "missing funding");
-                for source in &self.sources {
+                let (first, others) = self.sources.split_first().context("missing funding")?;
+                let Some(depth) = node.unspent_depth(first)? else {
+                    return Ok(None);
+                };
+                let mut left = self
+                    .policy
+                    .blocks_before_refund(depth, self.refund_blocks)?;
+                for source in others {
                     left = left.min(self.policy.closing(node, source, self.refund_blocks)?);
                 }
                 Some(left)
@@ -93,7 +120,7 @@ impl Route {
                 .map(|step| (&step.tx, step.fee))
                 .collect::<Vec<_>>();
             let in_mempool = node.check_relay(&suffix)?;
-            return Ok(Exit {
+            return Ok(Some(Exit {
                 payout: self.payout.clone(),
                 confirmed: None,
                 in_mempool,
@@ -103,7 +130,7 @@ impl Route {
                     .skip(in_mempool)
                     .map(|(tx, fee)| (tx.clone(), fee))
                     .collect(),
-            });
+            }));
         }
         anyhow::bail!("empty exit path")
     }
@@ -137,7 +164,7 @@ impl Exit {
 pub struct Ticket(pub [u8; 32]);
 
 impl Ticket {
-    const LIMIT: usize = 64 * 1024;
+    pub(super) const LIMIT: usize = 64 * 1024;
 
     fn digest(bytes: &[u8]) -> [u8; 32] {
         hash_domain(b"signed-exit/v3", &[bytes])

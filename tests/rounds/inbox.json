@@ -1,0 +1,8 @@
+{
+  "recipients": [
+    { "outputs": [[15000, 25000], [40000]] },
+    { "outputs": [[40000]] }
+  ],
+  "minimum_other_outputs": 1,
+  "wait_blocks": 24
+}

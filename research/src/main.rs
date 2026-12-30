@@ -1,6 +1,7 @@
 use glyphteck_proof_research::{
     SignatureRound,
     funded::{Costs, RATE, Round, create, quote},
+    independent,
     program::Programs,
     shrincsnet,
 };
@@ -59,7 +60,18 @@ fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&quote(plan)?)?);
             Ok(())
         }
+        [cmd, plan] if cmd == "quote-independent" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&independent::quote(plan.as_ref())?)?
+            );
+            Ok(())
+        }
         [cmd, file] if cmd == "replay" => replay(&Round::read(file)?),
+        [cmd, plan, file] if cmd == "independent" => {
+            independent::create(plan.as_ref(), file.as_ref())
+        }
+        [cmd, file] if cmd == "replay-independent" => independent::replay(file.as_ref()),
         [cmd, plan, file] if cmd == "create" => glyphteck_regtest::round::create(
             "research",
             std::path::Path::new(file),
@@ -73,7 +85,7 @@ fn main() -> anyhow::Result<()> {
             })
         }
         _ => anyhow::bail!(
-            "expected quote <plan.json>, replay <blocks.json>, create <plan.json> <blocks.json>, scale <plan.json>, signatures <blocks.json>, check-signatures <blocks.json>, images or shrincsnet"
+            "expected quote <plan.json>, quote-independent <plan.json>, replay <blocks.json>, create <plan.json> <blocks.json>, independent <plan.json> <blocks.json>, replay-independent <blocks.json>, scale <plan.json>, signatures <blocks.json>, check-signatures <blocks.json>, images or shrincsnet"
         ),
     }
 }

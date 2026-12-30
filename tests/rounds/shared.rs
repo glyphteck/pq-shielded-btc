@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     channel::tests::{Branches, only_payment, pair, party, rejected_early},
     joint::{self, Contribution},
-    payments::{Directory, Instructions, Invoice},
+    payments::{Directory, Instructions},
     pqsb::{Key, Purpose, destination},
     trial::Sponsor,
 };
@@ -74,7 +74,7 @@ fn instructions(holders: &[Holder], path: &Path, spec: &crate::Plan) -> Result<V
     let invoices = holders
         .iter()
         .zip(&spec.wallets)
-        .map(|(h, w)| Invoice::from_wallet(&h.wallet, w.deposit_sats))
+        .map(|(h, w)| h.wallet.payment_invoice(w.deposit_sats))
         .collect();
     let directory = Directory {
         plan: spec.clone(),

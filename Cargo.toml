@@ -15,10 +15,14 @@ keywords = ["bitcoin", "post-quantum", "shielded-payments", "regtest", "stark"]
 publish = false
 license = "Apache-2.0"
 
+[features]
+parallel = ["p3-uni-stark/parallel"]
+
 [dependencies]
 anyhow = "1"
 bitcoin = { version = "0.32.8", features = ["rand-std"] }
 glyphteck-delivery = { path = "delivery" }
+glyphteck-invoice = { path = "l1/invoice" }
 glyphteck-regtest = { path = "regtest" }
 hex = "0.4"
 hkdf = "0.12"

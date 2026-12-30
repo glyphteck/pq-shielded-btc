@@ -1,0 +1,8 @@
+{
+  "wait_blocks": 24,
+  "withdrawals": [{ "recipient": 0, "amount": "all" }],
+  "payments": [
+    { "deposit_sats": 3000000, "payment": { "offer": { "recipient": 0, "sats": 900000 } } },
+    { "deposit_sats": 3000000, "payment": { "offer": { "recipient": 0, "sats": 1100000 } } }
+  ]
+}

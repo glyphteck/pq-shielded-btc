@@ -202,3 +202,74 @@ fn payment_change_uses_a_single_capsule_and_two_viewing_keys() -> Result<()> {
     assert!(sender.payment_outputs(&two, 22_000, 90).is_err());
     Ok(())
 }
+
+/// Match the amounts at visits 128 and 130 of the independent forward trial.
+/// The ledger starts with two synthetic credits. No bitcoin output is spent.
+#[test]
+#[ignore = "generates two fresh single-spend proofs"]
+fn payment_with_a_payout_leaves_the_offline_recipient_an_independent_exit() -> Result<()> {
+    use std::time::Instant;
+
+    const FEE: u64 = 136_000;
+    const VERIFIER: SingleVerifier = SingleVerifier::Sha256V2;
+
+    fn accept(ledger: &mut Ledger, height: u32, envelope: Envelope, start: Instant) -> Result<()> {
+        let prepared = start.elapsed();
+        let Envelope::SingleSpend { proof, .. } = &envelope else {
+            anyhow::bail!("expected a single proof")
+        };
+        let wire = envelope.encode()?;
+        let reader = Instant::now();
+        let received = Envelope::decode(&wire)?;
+        ledger.apply_at(height, &received)?;
+        let verified = reader.elapsed();
+        let elapsed = start.elapsed();
+        assert!(ledger.apply_at(height, &received).is_err());
+        println!(
+            "visit {height} prepare {prepared:?} through verification {elapsed:?} \
+             decode/verify {verified:?} proof {} bytes envelope {} bytes",
+            proof.len(),
+            wire.len()
+        );
+        Ok(())
+    }
+
+    let payer = Wallet::new();
+    let bystander = Wallet::new();
+    let payee = Wallet::new();
+    let invoice = payee.delivery(None);
+    let backup = payee.backup();
+    let mut ledger = Ledger::open(OutPoint::null(), payer.deposit(1_400_000)?, schedule()?)?;
+    ledger.apply_at(103, &Envelope::Deposit(bystander.deposit(1_600_000)?))?;
+    let first = Payout {
+        sats: 500_000,
+        recipient: [1; 32],
+    };
+    let second = Payout {
+        sats: 264_000,
+        recipient: [2; 32],
+    };
+
+    let start = Instant::now();
+    let input = payer.one(&ledger)?;
+    let available = input.value.checked_sub(first.sats).context("payout")?;
+    let outputs = payer.payment_outputs(&[(invoice, 400_000)], available, FEE)?;
+    let payment = payer.prove_spend(VERIFIER, &ledger, vec![input], outputs, Some(first), FEE)?;
+    accept(&mut ledger, 128, payment, start)?;
+    assert_eq!(ledger.payouts(), &[first]);
+    assert_eq!(ledger.balance(), 2_364_000);
+    let change_backup = payer.backup();
+
+    let payee = Wallet::restore(backup);
+    assert_eq!(payee.one(&ledger)?.value, 400_000);
+    let start = Instant::now();
+    let exit = payee.prove_single_withdrawal(VERIFIER, &ledger, second, FEE)?;
+    accept(&mut ledger, 130, exit, start)?;
+    assert_eq!(ledger.payouts(), &[first, second]);
+    assert_eq!(ledger.spent_count(), 2);
+    assert_eq!(ledger.balance(), 1_964_000);
+    assert_eq!(payee.scan(&ledger)?.balance()?, 0);
+    assert_eq!(Wallet::restore(change_backup).one(&ledger)?.value, 364_000);
+    assert_eq!(bystander.one(&ledger)?.value, 1_600_000);
+    Ok(())
+}

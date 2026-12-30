@@ -17,7 +17,7 @@ pub const PROOF_FEE: u64 = RATE * 68_000;
 
 pub fn mine(node: &Node, tx: &Transaction, height: u32, fee: u64) -> Result<()> {
     let size = tx.vsize() as u64;
-    println!("block {height}   {size} vB   {fee} miner sats");
+    eprintln!("block {height}   {size} vB   {fee} miner sats");
     ensure!(size * RATE <= fee, "payment exceeds the signed budget");
     node.broadcast_and_mine(tx, height, fee)
 }
@@ -123,7 +123,7 @@ impl<S: Payment + Clone> Locked<S> {
         })
     }
 
-    fn transaction(
+    pub(crate) fn transaction(
         &self,
         event: &S::Event,
         funding: Option<&Coin>,

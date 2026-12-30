@@ -90,7 +90,7 @@ export function createBitcoinWallets(runtime, {
             signPayment: (digest, ref) => bitcoinSignature(keys, 'signTaproot', digest, ref),
             publicKey: id => keys.inscriptionKeys.publicKey(id),
             signReveal: (digest, id) => bitcoinSignature(keys.inscriptionKeys, 'signScriptPath', digest, id),
-            resume,
+            resume: id => resume(id, input),
             async broadcastAttempt(hex) {
                 try { return { txid: await ports.chain.broadcast(hex) }; }
                 catch (error) { broadcastError = error; return {}; }
@@ -110,16 +110,26 @@ export function createBitcoinWallets(runtime, {
             });
         } finally { release(); }
     }
-    function resume(operationId) {
-        if (!running.has(operationId)) {
-            const task = command('resume', { operationId }).finally(() => running.delete(operationId));
-            running.set(operationId, task);
+    function paymentScope({ walletId, network } = {}) {
+        const bound = {};
+        if (walletId !== undefined) bound.walletId = walletId;
+        if (network !== undefined) bound.network = network;
+        return bound;
+    }
+    function resume(operationId, scope) {
+        const bound = paymentScope(scope);
+        const key = JSON.stringify([operationId, bound]);
+        if (!running.has(key)) {
+            const task = command('resume', { operationId, ...bound }).finally(() => running.delete(key));
+            running.set(key, task);
         }
-        return running.get(operationId);
+        return running.get(key);
     }
     const command = async (method, input) => frozen(await inventoryCommand(method, input));
     const owner = {
         wallets: () => inventoryCommand('wallets').then(wallets => wallets.map(wallet => frozen(wallet))),
+        savingsWallet: ({ create = false } = {}) => command('savingsWallet', { create }),
+        inventory: ({ walletId, network }) => command('inventory', { walletId, network }),
         createWallet: ({ name } = {}) => command('createWallet', { name }),
         renameWallet: (walletId, name) => command('renameWallet', { walletId, name }),
         address: ({ walletId, network }) => command('address', { walletId, network }),
@@ -136,13 +146,13 @@ export function createBitcoinWallets(runtime, {
         },
         ...Object.fromEntries(escrowRequests.map(method => [method, request => command(method, { request })])),
         ...Object.fromEntries(escrowReviews.map(method => [method, review => command(method, { review })])),
-        sendPayment: review => command('sendPayment', { review }),
+        sendPayment: (review, scope) => command('sendPayment', { review, ...paymentScope(scope) }),
         sendInscriptionTransfer: review => command('sendInscriptionTransfer', { review }),
         publish: review => command('publish', { review }),
         resume,
-        operation: operationId => command('operation', { operationId }),
+        operation: (operationId, scope) => command('operation', { operationId, ...paymentScope(scope) }),
         operations: input => command('operations', input),
-        cancelOperation: operationId => command('cancelOperation', { operationId }),
+        cancelOperation: (operationId, scope) => command('cancelOperation', { operationId, ...paymentScope(scope) }),
         inspectForDeletion: ({ retirement } = {}) => command('inspectForDeletion', { retirement }),
         prepareRetirement: ({ expectedRevision } = {}) => command('prepareRetirement', { expectedRevision }),
         markRetirementDispatched: retirement => command('markRetirementDispatched', { retirement }),

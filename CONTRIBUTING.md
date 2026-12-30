@@ -39,6 +39,12 @@ python3 -B examples/budget.py --round fixtures/regtest.json
 python3 -B examples/budget.py --round fixtures/receipts.json
 python3 -B examples/budget.py --round fixtures/shared.json
 python3 -B examples/budget.py --round fixtures/equal.json
+python3 -IB examples/budget.py --round fixtures/inbox.json
+python3 -IB examples/budget.py --round fixtures/offline.json
+python3 -IB examples/budget.py --round research/fixtures/independent-direct.json
+python3 -IB examples/budget.py --round research/fixtures/independent-close.json
+python3 -IB examples/budget.py --round research/fixtures/independent-forward.json
+python3 -IB examples/budget.py --round research/fixtures/independent-sealed.json
 python3 -B examples/budget.py --round research/fixtures/funded-regtest.json
 python3 -B examples/budget.py --round research/fixtures/funded-paired.json
 python3 -B examples/budget.py --round research/fixtures/funded-consolidate.json
@@ -104,6 +110,35 @@ cargo test --release --locked --workspace --lib --tests -- --ignored --test-thre
 ```
 
 the [comparison test](tests/rounds/private_payments.rs) constructs two histories with the same public payouts. [the combined payment](tests/rounds/combine) checks that a recipient can spend more than either receipt alone. the [single transfer example](REPRODUCING.md#verify-a-single-transfer) creates one proof.
+
+**check independent receipt and recovery.** the [sealed invoice](tests/rounds/offline.rs) and [ordinary address](tests/rounds/inbox.rs) checks include [fee quotes](REPRODUCING.md#what-if-the-sender-disconnects) and need no node or proof generation. public replay uses stock core.
+
+```sh
+cargo test --release --locked -p glyphteck-delivery --lib -- relay_frame_preserves_exact_objects_and_rejects_nonzero_padding
+cargo test --release --locked --lib -- --test-threads=1 channel::offline::tests inbox::tests
+cargo test --release --locked -p glyphteck-regtest --lib -- batched_rpc_results nullable_rpc_results
+cargo test --release --locked -p glyphteck-regtest --lib -- --ignored --nocapture batched_regtest_reads
+cargo run --release --locked -- replay-inbox fixtures/inbox.json
+cargo run --release --locked -- replay-offline fixtures/offline.json
+cargo run --release --locked --example inbox-scan -- fixtures/inbox.json
+```
+
+for an existing payment, [replay public blocks and measure the verifier](research/README.md#check-an-existing-payment). the [public counter](tests/public_recordings.py) can independently reproduce the amounts and fees from those same blocks.
+
+the [rolling pool checks](research/tests/rounds/independent.rs) exercise the new payment rules on the host. the first two commands need no daemon. the last command needs the [research node](research/README.md#run-the-optional-build) on the path. it signs a fresh disposable opening and replays existing public blocks. none of these commands generates a proof.
+
+```sh
+cargo test --release --locked --manifest-path research/Cargo.toml -p glyphteck-verifier --lib -- recursive_controls_are_in_the_pinned_sdk
+cargo test --release --locked --manifest-path research/Cargo.toml --lib -- --nocapture --test-threads=1 \
+  every_prefix_uses_the_same_frontier_after_pruning independent::plan::tests:: \
+  onward_payment_and_exit_use_one_owner_request_after_restart \
+  equal_partial_exits_preserve_different_private_balances \
+  compact_slots_recover_but_the_current_rolling_guest_rejects_them \
+  sealed_authorizations_require_the_pool_recipient_and_verified_spend \
+  independent_receipts_follow_live_markers_and_undo a_pruned_holder_keeps_spending_across_unrelated_deposits
+cargo test --release --locked --manifest-path research/Cargo.toml --lib -- --ignored --test-threads=1 \
+  independent_funding_binds_the_live_coin_and_historical_receipts pruned_wallet_replays_only_the_selected_verified_prefix
+```
 
 the optional [research wallet checks](research/tests/rounds/wallet.rs) exercise authorization and the resulting pool state directly. they use the research workspace dependencies. there is no new program image or proof to generate here.
 

@@ -59,6 +59,17 @@ impl Issued {
     }
 }
 
+impl Contract {
+    pub(super) fn payer_key(&self, key: &Backup) -> Result<SecretKey> {
+        let secret = signer(key)?;
+        ensure!(
+            PublicKey::from_secret_key(&Secp256k1::new(), &secret) == self.payer,
+            "wrong payer"
+        );
+        Ok(secret)
+    }
+}
+
 impl Channel {
     /// Single writer per lock. Reopening at the same previous balance and
     /// sending the identical order returns the original proof and signature.
@@ -76,8 +87,7 @@ impl Channel {
             recipient,
         } = order;
         ensure!(self.paid == previous, "outgoing balance changed");
-        self.ready(node)?;
-        let secret = self.payer_key(key)?;
+        let secret = self.contract.payer_key(key)?;
         let input = Zeroizing::new(encode(&(
             self.ledger.pool(),
             self.ledger.tree().root(),
@@ -110,15 +120,6 @@ impl Channel {
         Ok((self, receipt, entry.offer))
     }
 
-    fn payer_key(&self, key: &Backup) -> Result<SecretKey> {
-        let secret = signer(key)?;
-        ensure!(
-            PublicKey::from_secret_key(&Secp256k1::new(), &secret) == self.contract.payer,
-            "wrong payer"
-        );
-        Ok(secret)
-    }
-
     /// Rebuild the payer's ledger from a freshly checked lock. Return
     /// the last exact offer, including one saved before a lost response.
     pub fn resume_sender(
@@ -128,7 +129,7 @@ impl Channel {
         retained: Option<Sent>,
     ) -> Result<(Self, Option<(Sent, Offer)>)> {
         ensure!(self.paid == 0, "expected fresh channel");
-        self.payer_key(key)?;
+        self.contract.payer_key(key)?;
         let record = key.reopen()?;
         let source = binding(&self.source);
         let mut seen = retained.is_none();

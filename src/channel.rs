@@ -16,6 +16,12 @@ mod outgoing;
 pub use outgoing::{Order, Sent};
 mod receipt;
 pub use receipt::{Claim, Receipt};
+mod offline;
+pub(crate) use offline::demo::Task;
+pub use offline::demo::{OfflineBudget, create_offline, quote_offline, replay_offline};
+pub use offline::{InvoiceFunding, InvoiceOrder, OfflineInvoice, OfflineReceipt, serve_invoice};
+mod recording;
+pub use recording::ChannelCosts;
 mod swap;
 pub use swap::{Counterpayment, ExchangeReceipt, ExchangeStatus, HeldPayment};
 
@@ -63,23 +69,31 @@ impl OutputState {
     /// No confirmed output on this branch means there is no state to report.
     fn read(node: &RegtestNode, coin: &Coin) -> Result<Option<Self>> {
         use crate::joint::Policy as _;
-        use glyphteck_regtest::CoinHistory;
         node.with_pending(node.chain_tip()?, &[coin.point], |pending| {
-            let spender = pending.spender(coin.point);
-            Ok(match node.coin_history(coin)? {
-                CoinHistory::Missing => None,
-                CoinHistory::Spent(tx) => {
-                    ensure!(spender.is_none(), "confirmed spend also pending");
-                    Some(Self::Spent(tx.compute_txid()))
-                }
-                CoinHistory::Unspent(confirmations) => Some(match spender {
-                    Some(tx) => Self::PendingSpend {
-                        confirmations,
-                        by: tx.compute_txid(),
-                    },
-                    None => Self::Available { confirmations },
-                }),
-            })
+            Self::observe(node, coin, pending)
+        })
+    }
+
+    fn observe(
+        node: &RegtestNode,
+        coin: &Coin,
+        pending: &glyphteck_regtest::mempool::Spends,
+    ) -> Result<Option<Self>> {
+        use glyphteck_regtest::CoinHistory;
+        let spender = pending.spender(coin.point);
+        Ok(match node.coin_history(coin)? {
+            CoinHistory::Missing => None,
+            CoinHistory::Spent(tx) => {
+                ensure!(spender.is_none(), "confirmed spend also pending");
+                Some(Self::Spent(tx.compute_txid()))
+            }
+            CoinHistory::Unspent(confirmations) => Some(match spender {
+                Some(tx) => Self::PendingSpend {
+                    confirmations,
+                    by: tx.compute_txid(),
+                },
+                None => Self::Available { confirmations },
+            }),
         })
     }
 }
@@ -195,6 +209,10 @@ impl Policy {
         let depth = node
             .unspent_depth(source)?
             .context("funding missing or spent")?;
+        self.blocks_before_refund(depth, refund_blocks)
+    }
+
+    fn blocks_before_refund(&self, depth: u32, refund_blocks: u16) -> Result<u32> {
         ensure!(
             self.confirmations > 0 && depth >= u32::from(self.confirmations),
             "funding not confirmed"

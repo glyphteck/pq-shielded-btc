@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bitcoin::{Amount, ScriptBuf, Transaction, TxOut, consensus::serialize, script::PushBytesBuf};
+pub(crate) use glyphteck_invoice::collection_fee;
 use glyphteck_regtest::{Coin, read_data};
 use std::collections::HashSet;
 
@@ -263,9 +264,15 @@ pub fn alternatives(directory: impl AsRef<std::path::Path>) -> Result<Vec<Altern
     Ok(rows)
 }
 
+/// One recipient can collect the aggregate. Each line is a positive
+/// amount, even when individual lines are too small for a Bitcoin output.
+pub(crate) fn invoice_total(payments: &[u64]) -> Result<u64> {
+    glyphteck_invoice::invoice_total(payments, crate::ledger::MAX_BATCH_SPENDS)
+        .map_err(anyhow::Error::msg)
+}
+
 pub(crate) fn check_collection(sats: u64) -> Result<()> {
-    funded(sats, Vec::new(), [0; 32], None).context("withdrawal too small to collect")?;
-    Ok(())
+    glyphteck_invoice::check_collection(sats).map_err(anyhow::Error::msg)
 }
 
 pub(crate) fn sweep(coin: &Coin, to: Destination) -> Result<Vec<TxOut>> {

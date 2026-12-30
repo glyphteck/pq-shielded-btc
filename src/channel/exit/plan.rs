@@ -62,7 +62,7 @@ impl ExitPlan {
             .iter()
             .map(|(ticket, bytes)| {
                 let route = ticket.route(bytes)?;
-                let exit = route.observe(node)?;
+                let exit = route.exit(node)?;
                 Ok((route, exit))
             })
             .collect::<Result<Vec<_>>>()?;

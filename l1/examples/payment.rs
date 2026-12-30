@@ -45,10 +45,13 @@ fn main() -> Result<()> {
             .ok_or_else(|| Failure::new("no spendable fixture output"))?;
         let funding = Funding {
             outpoints: &[coin.point],
-            sats_per_vbyte: 2,
+            sats_per_vbyte: 2.0,
             max_fee_sats: 1_000,
         };
-        let review = wallet.prepare_payment(&account.id, funding, &recipient.address, 10_000)?;
+        let mut proposal = [0; 16];
+        getrandom::getrandom(&mut proposal).map_err(|_| Failure::new("randomness unavailable"))?;
+        let review =
+            wallet.prepare_payment(&account.id, proposal, funding, &recipient.address, 10_000)?;
         let terms = review.terms();
         // This example authorizes only the specified synthetic self-payment.
         assert_eq!(terms.destination, recipient.address);

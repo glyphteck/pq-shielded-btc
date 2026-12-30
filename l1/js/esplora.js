@@ -9,6 +9,7 @@ const transactionId = value => {
     return value;
 };
 const changed = () => Object.assign(new Error('bitcoin request owner changed'), { code: 'BITCOIN_REQUEST_CHANGED' });
+const decoder = new TextDecoder('utf-8', { fatal: true });
 
 // One Esplora transport for direct wallets and recovery. Discovery, unspentness
 // and chain placement are public-indexer observations, not SPV/full-node proof.
@@ -21,10 +22,10 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
     let closed = false;
     const activeRequests = new Set();
     const isCurrent = () => !closed && ownerCurrent();
-    function addressPath(address) {
+    function addressResource(address) {
         if (typeof address !== 'string' || address.length > 90) throw new Error('invalid bitcoin address');
-        bitcoinInventoryRule('destination', { network, address });
-        return `/address/${encodeURIComponent(address)}`;
+        const { script } = bitcoinInventoryRule('destination', { network, address });
+        return { script, path: `/address/${encodeURIComponent(address)}` };
     }
     async function request(path, options, consume) {
         const dispatch = async () => {
@@ -34,7 +35,8 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
             const active = { controller, finish: () => { clearTimeout(timeout); activeRequests.delete(active); } };
             activeRequests.add(active);
             try {
-                const response = await fetcher(`${endpoint}${path}`, { ...options, signal: controller.signal, credentials: 'omit', redirect: 'error' });
+                const response = await fetcher(`${endpoint}${path}`, { ...options, signal: controller.signal,
+                    credentials: 'omit', redirect: 'error', cache: 'no-store' });
                 return { response, finish: active.finish, abort: () => controller.abort() };
             } catch (error) { active.finish(); if (!isCurrent()) throw changed(); throw error; }
         };
@@ -51,14 +53,14 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
             throw error;
         } finally { packet.finish(); }
     }
-    const text = async (response, limit) => new TextDecoder().decode(await readResponse(response, limit)).trim();
+    const text = async (response, limit) => decoder.decode(await readResponse(response, limit)).trim();
     const json = (path, options = {}) => request(path, options, async response => {
-        if (!response.ok) throw new Error(`bitcoin service unavailable (${response.status})`);
+        if (response.status !== 200) throw new Error(`bitcoin service unavailable (${response.status})`);
         return JSON.parse(await text(response, 4_000_000));
     });
     async function readHash(path, error) {
         return request(path, {}, async response => {
-            if (!response.ok) throw new Error(error);
+            if (response.status !== 200) throw new Error(error);
             return transactionId(await text(response, 128));
         });
     }
@@ -86,13 +88,10 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
         if (ids.size !== entries.length || cursor && ids.has(cursor)) throw new Error('bitcoin address history cursor repeated');
         return entries;
     }
-    async function transaction(txid) {
+    async function transactionHex(txid) {
         return request(`/tx/${transactionId(txid)}/hex`, {}, async response => {
-            if (!response.ok) throw new Error('bitcoin funding transaction unavailable');
-            const hex = await text(response, 8_000_000);
-            const { id, coinbase } = bitcoinInventoryRule('wireTransaction', { hex });
-            if (id !== txid) throw new Error('bitcoin funding transaction mismatch');
-            return { hex, coinbase };
+            if (response.status !== 200) throw new Error('bitcoin funding transaction unavailable');
+            return text(response, 8_000_000);
         });
     }
     async function checkpoint() {
@@ -119,7 +118,7 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
         async rawBlock(blockHash) {
             transactionId(blockHash);
             return request(`/block/${blockHash}/raw`, {}, async response => {
-                if (!response.ok) throw new Error('bitcoin raw block unavailable');
+                if (response.status !== 200) throw new Error('bitcoin raw block unavailable');
                 const bytes = await readResponse(response, 4_000_000);
                 if (bytes.length < 81) throw new Error('invalid bitcoin raw block');
                 if (bitcoinInventoryRule('wireHeader', { hex: toHex(bytes.subarray(0, 80)) }) !== blockHash) throw new Error('bitcoin block hash mismatch');
@@ -143,38 +142,47 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
             return bitcoinInventoryRule('feeQuote', { recommended: fees });
         },
         async addressSummary(address) {
-            const summary = await json(addressPath(address));
+            const summary = await json(addressResource(address).path);
             const chainTxCount = summary?.chain_stats?.tx_count, mempoolTxCount = summary?.mempool_stats?.tx_count;
             if (summary?.address !== address) throw new Error('invalid bitcoin address summary');
             return bitcoinInventoryRule('addressSummary', { chainTxCount, mempoolTxCount });
         },
         async addressTransactions(address, { lastSeenTxid = null } = {}) {
-            const path = addressPath(address) + '/txs/chain' + (lastSeenTxid == null ? '' : `/${transactionId(lastSeenTxid)}`);
+            const path = addressResource(address).path + '/txs/chain' + (lastSeenTxid == null ? '' : `/${transactionId(lastSeenTxid)}`);
             const transactions = historyPage(await json(path), true, 25, lastSeenTxid);
             return { transactions, nextCursor: transactions.length === 25 ? transactions.at(-1).txid : null, complete: transactions.length < 25 };
         },
         async addressMempool(address) {
-            const transactions = historyPage(await json(addressPath(address) + '/txs/mempool'), false, 50);
+            const transactions = historyPage(await json(addressResource(address).path + '/txs/mempool'), false, 50);
             // Esplora provides no mempool pagination. Exactly 50 entries may be
             // a truncated response and cannot certify complete address history.
             return { transactions, complete: transactions.length < 50 };
         },
         async unspent(address) {
-            const outputs = await json(addressPath(address) + '/utxo');
+            const { path, script } = addressResource(address);
+            const outputs = await json(path + '/utxo');
             if (!Array.isArray(outputs) || outputs.length > 10_000) throw new Error('invalid bitcoin fee funding outputs');
-            const seen = new Set();
+            const seen = new Set(), claims = new Map();
             for (const output of outputs) {
                 transactionId(output.txid);
                 const identity = `${output.txid}:${output.vout}`;
                 if (!Number.isSafeInteger(output.vout) || output.vout < 0 || output.vout > 0xffffffff || !Number.isSafeInteger(output.value) ||
                     output.value <= 0 || output.value > MAX_MONEY_SATS || typeof output.status?.confirmed !== 'boolean' || seen.has(identity)) throw new Error('invalid bitcoin fee funding output');
                 seen.add(identity);
+                if (!claims.has(output.txid)) claims.set(output.txid, []);
+                claims.get(output.txid).push({ vout: output.vout, value: output.value });
             }
-            const transactions = new Map(), result = [];
+            const verified = new Map(), result = [];
             let tip;
             for (const output of outputs) {
-                if (!transactions.has(output.txid)) transactions.set(output.txid, await transaction(output.txid));
-                const { coinbase } = transactions.get(output.txid);
+                const { txid } = output;
+                if (!verified.has(txid)) {
+                    const hex = await transactionHex(txid);
+                    const coinbase = bitcoinInventoryRule('fundingOutputs', { txid, hex, script, outputs: claims.get(txid) });
+                    if (typeof coinbase !== 'boolean') throw new Error('invalid bitcoin funding output');
+                    verified.set(txid, coinbase);
+                }
+                const coinbase = verified.get(txid);
                 const mature = await maturity(coinbase, output.status, () => tip ||= checkpoint());
                 result.push({ txid: output.txid, vout: output.vout, valueSats: output.value, confirmed: output.status.confirmed, mature });
             }
@@ -193,17 +201,20 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
             return ids;
         },
         async rawTransaction(txid) {
-            return (await transaction(txid)).hex;
+            const hex = await transactionHex(txid);
+            if (bitcoinInventoryRule('wireTransaction', { hex }).id !== txid) throw new Error('bitcoin funding transaction mismatch');
+            return hex;
         },
         async transactionStatus(txid) {
             // The standalone status route can report unconfirmed for an
             // unknown id. The transaction resource establishes existence.
             return request(`/tx/${transactionId(txid)}`, {}, async response => {
                 if (response.status === 404) {
-                    await response.body?.cancel();
+                    // An interrupted response cannot establish absence for a relay retry.
+                    if (response.body) await readResponse(response, 4_000_000);
                     return null;
                 }
-                if (!response.ok) throw new Error(`bitcoin transaction status unavailable (${response.status})`);
+                if (response.status !== 200) throw new Error(`bitcoin transaction status unavailable (${response.status})`);
                 const transaction = JSON.parse(await text(response, 4_000_000)), status = transaction?.status;
                 if (transaction?.txid !== txid || typeof status?.confirmed !== 'boolean') throw new Error('invalid bitcoin transaction status');
                 if (!status.confirmed) return { confirmed: false };
@@ -226,7 +237,7 @@ export function createWalletChain(runtime, { network, fetcher = globalThis.fetch
         async broadcast(hex) {
             const { id: expected } = bitcoinInventoryRule('wireTransaction', { hex });
             return request('/tx', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: hex }, async response => {
-                if (!response.ok) throw new Error(`bitcoin broadcast unconfirmed (${response.status}); signed transaction retained`);
+                if (response.status !== 200) throw new Error(`bitcoin broadcast unconfirmed (${response.status}); signed transaction retained`);
                 const actual = transactionId(await text(response, 128));
                 if (actual !== expected) throw new Error('bitcoin broadcast returned another transaction id');
                 return actual;

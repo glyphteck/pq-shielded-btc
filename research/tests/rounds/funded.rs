@@ -42,6 +42,28 @@ fn recording() -> Result<Round> {
 
 #[test]
 #[ignore = "requires glyphteck-proof-regtestd on PATH, no prover"]
+fn pruned_wallet_replays_only_the_selected_verified_prefix() -> Result<()> {
+    let round = Round::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/funded-paired.json"
+    ))?;
+    let (height, tip) = (
+        105,
+        "4d78d74ff15aa560e882cce1d173220d1c62861cda833635b092480cf3663f4d".parse()?,
+    );
+    let saved = Backup::new(&[4; 32])?;
+    let witness = round.wallet_at(height, tip, &saved)?;
+    let pool = round.pool_at(height, tip)?;
+    assert_eq!(witness.root(), pool.0.tip.state.root());
+    assert_eq!((witness.notes(), witness.sats()?), (0, 0));
+    assert!(witness.path_bytes()? < borsh::object_length(&pool.0.tip.state)?);
+    assert!(round.wallet_at(height - 1, tip, &saved).is_err());
+    assert!(round.wallet_at(height + 1, tip, &saved).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires glyphteck-proof-regtestd on PATH, no prover"]
 fn a_checked_pool_can_resume_from_before_the_first_payment() -> Result<()> {
     let round = recording()?;
     let node = Node::import(Engine::Proof, round.blocks())?;

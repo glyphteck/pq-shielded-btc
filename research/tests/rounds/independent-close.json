@@ -1,0 +1,18 @@
+{
+  "wait_blocks": 24,
+  "withdrawals": [
+    { "recipient": 0, "amount": "all" },
+    { "recipient": 1, "amount": "all" }
+  ],
+  "payments": [
+    {
+      "deposit_sats": 3136000,
+      "payment": {
+        "direct": [
+          { "recipient": 0, "sats": 1400000 },
+          { "recipient": 1, "sats": 1600000 }
+        ]
+      }
+    }
+  ]
+}

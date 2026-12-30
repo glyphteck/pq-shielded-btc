@@ -47,6 +47,21 @@ test('a local transaction decodes without configuring a node', () => {
     assert.throws(() => sdk.createBitcoinChain({ network: 'MAINNET' }), /explorer endpoint required/u);
 });
 
+test('invoice review reads bounded text once without entering wallet or chain code', () => {
+    const { bitcoinInventoryRule } = createBitcoinL1(wasm);
+    const inspect = request => bitcoinInventoryRule('shieldedInvoice', request);
+    const pins = { network: 'REGTEST', issuer: '02'.repeat(33), invoiceId: '00'.repeat(32) };
+    let reads = 0;
+    assert.throws(() => inspect({ ...pins, get invoice() { reads += 1; return '00'; } }), /invalid invoice encoding/u);
+    assert.equal(reads, 1);
+    assert.throws(() => inspect({ ...pins, network: 'MAINNET', invoice: '00' }), /regtest invoice/u);
+    assert.throws(() => inspect({ ...pins, invoice: '00'.repeat(16_384) }), /invalid invoice request/u);
+    assert.throws(() => inspect({ ...pins, invoice: '00', paymentsSats: undefined }), /invalid invoice request/u);
+    const nested = { get invoice() { assert.fail('nested input read'); } };
+    assert.throws(() => inspect({ ...pins, invoice: nested }), /invalid invoice request/u);
+    assert.throws(() => inspect([...Object.values(pins), '00']), /invalid invoice request/u);
+});
+
 test('the public wallet can create, close and restore from a versioned ciphertext port', async () => {
     const sdk = createBitcoinL1(wasm);
     const uid = 'disposable';

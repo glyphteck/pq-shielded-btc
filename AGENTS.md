@@ -16,6 +16,7 @@ read [the overview](README.md) and [what each component verifies](BOUNDARIES.md)
 | what survives a restart? | [wallet](src/wallet.rs), [pending windows](src/payments.rs), [signed settlement](src/exit.rs), [missing handoff](src/exit/contribution.rs), [relay scheduling](src/joint/schedule.rs), [pending spends](regtest/src/mempool.rs), [storage](delivery/src/recovery.rs) |
 | where can we reduce fees? | [comparison and reproduction](COMPARISON.md), [proof transport](src/packing.rs), [segwit layout](src/witness/layout.rs), [fee assumptions](DESIGN.md#3-paying-for-the-full-history) |
 | how can a payee leave? | [withdrawals](src/wallet/withdrawals.rs), [claims](src/channel/receipt.rs), [payer retries](src/channel/outgoing.rs), [split exits](src/channel/fanout.rs), [watcher](src/channel/exit.rs), [timeout return](src/channel/refund.rs), [fees and disclosure](examples/exits.rs) |
+| how does a recipient recover without a sender? | [sealed claims](src/channel/offline.rs), [one-use payments](src/inbox.rs), [public block access](examples/inbox-scan.rs), [rolling pool](research/src/independent.rs), [wallet scan](research/src/independent/stream.rs) |
 | what information does a wallet need? | [two note slots](delivery/src/allocation.rs), [archives](src/availability.rs), [publication order](src/ordering.rs), [script discovery](src/index/discovery.rs) |
 | what would change in bitcoin? | [rule comparison](CONSENSUS.md), [transaction binding](research/binding/src/lib.rs), [programs](research/payments/src/lib.rs) |
 

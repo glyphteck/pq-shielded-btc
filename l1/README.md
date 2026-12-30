@@ -11,6 +11,7 @@ use the wallet as a [rust library](WALLET.md) or from [javascript](js/README.md)
 | create a wallet, review a payment, reopen and recover the result offline | [rust example](examples/payment.rs) |
 | derive a disposable taproot address | [node example](examples/disposable.mjs) |
 | read a raw transaction, block or inscription | [rust parser](src/bitcoin_data.rs) and [javascript examples](js/README.md) |
+| review a private regtest invoice without a wallet or node | [offline invoice review](#review-an-invoice-offline) |
 | connect a node with local cookie authentication | [node profile](../BITCOIN.md#connect-a-node) and [javascript providers](js/README.md#connect-to-bitcoin-core) |
 | verify a public shielded history | [disconnected reader](../reader/README.md) |
 
@@ -31,7 +32,7 @@ from the repository root, run the offline example with `cargo run --manifest-pat
 glyphteck-bitcoin = { path = "../pq-shielded-btc/l1" }
 ```
 
-implement the [chain](src/wallet/chain.rs) and [storage](src/wallet/storage.rs) traits at the application boundary. the [native guide](WALLET.md) describes the required durability, network binding and failure semantics.
+the synchronous host implements the [chain](src/wallet/chain.rs) and [storage](src/wallet/storage.rs) traits. asynchronous hosts can drive the same [session](src/wallet.rs) one typed effect at a time, including through the [esplora adapter](src/wallet/esplora.rs). the [native guide](WALLET.md) describes durability, network binding, payment scope and recovery.
 
 ## javascript
 
@@ -52,6 +53,23 @@ node l1/examples/disposable.mjs
 ```
 
 for development, omit `--release` and use the wasm under `debug/`. a browser host can generate a separate `--target web` package and initialize it before passing its namespace to `createBitcoinL1`. a host with an existing wasm build can link the rust library and pass its initialized bindings directly. [javascript guide](js/README.md)
+
+## review an invoice offline
+
+the [stock participant](../INVOICE.md) and the [portable reader](src/bitcoin_invoice.rs) share one [wire format and amount policy](invoice/src/lib.rs). keep the original message confidential. the hex contains the ordered payments and destination. authenticate its sender and bind the expected issuer and invoice id to that exact message before review.
+
+use `glyphteck_bitcoin::bitcoin_invoice::review(&request)` with a typed `Request` in rust. in javascript call `bitcoinInventoryRule('shieldedInvoice', request)` on the object returned by `createBitcoinL1`. the json object has exactly four string fields.
+
+| field | value |
+| --- | --- |
+| `network` | `REGTEST` |
+| `issuer` | compressed channel public key, 66 lowercase hex characters |
+| `invoiceId` | authenticated invoice digest, 64 lowercase hex characters |
+| `invoice` | canonical postcard bytes in lowercase hex, at most 4,096 bytes before encoding |
+
+the result contains `network`, `issuer`, `invoiceId`, ordered `paymentsSats`, `totalSats` and the complete `payoutScript` in hex. [generate a disposable request and expected result](../INVOICE.md#check-the-two-roles) with the stock writer.
+
+the reader checks the digest, issuer, delivery key encoding, payment limits and collection minimum. it cannot establish who controls a key, whether a channel is funded, whether a payment arrived or whether an exit is still available. review has no access to account state and authorizes nothing.
 
 ## single-deposit escrow
 

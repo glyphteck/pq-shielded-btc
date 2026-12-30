@@ -1,4 +1,4 @@
-# research review · december 27, 2026
+# research review · december 28, 2026
 
 **what can a payee spend if every other party stops responding?** in the [ordinary stock round](BOUNDARIES.md#bitcoin-ownership), a recipient can relay a complete signed package. until it is complete, a private note is conditional. [prefunded contracts](BOUNDARIES.md#earlier-exits-on-unmodified-bitcoin) change when an individual can leave and add deadlines. in the [research pool](research/PROTOCOL.md), the recipient can prove a new state and request a withdrawal. each new state still needs block space and fees.
 
@@ -63,6 +63,19 @@ the table lists the ideas we reused and the assumptions we changed. [the experim
 [bitcoin private money, december 22](https://github.com/RAF-BTC/bitcoin-private-money/blob/10fe1df239472fb68d4c033b5fd89e7ac5ab0bc2/README.md) recovers a separate asset from its seed and bitcoin history. its halo 2 payment can dedicate a third note to a relayer. its quoted size omits the obligation of paying out a round in bitcoin. here the two encrypted slots can pay a second person only when the sender needs no change. [public data rewards](DESIGN.md) and [fee sponsors](COMPARISON.md#raise-a-fee-without-changing-a-signed-payout) expose bitcoin outputs. a stock wallet needs the [live keys and signing records](BOUNDARIES.md#backup-requirements) as well as its note seed.
 
 in our [stock block proposals](CONTRIBUTING.md#candidate-blocks), core accepted the payout while every data spend was still absent. a wallet needs a way to restore both the transaction and its history. the [full receipt](INDEX.md#rebuild-the-relay-package-from-a-receipt) contains enough information to regenerate the data spends after they leave the chain. the [detached and commitment experiments](COMPARISON.md#what-can-leave-the-chain) still depend on a separate archive. if nobody retained the missing data in any form, a commitment cannot supply it.
+
+### what happens when another payment confirms first?
+
+an old commitment can still prove that a note existed. the wallet must also establish that nobody has spent it since then. the [rolling pool](research/PROTOCOL.md#spending-from-an-earlier-root) borrows several design choices.
+
+| reference | what we use | what it costs |
+| --- | --- | --- |
+| zebra checks [previous note roots](https://github.com/ZcashFoundation/zebra/blob/42a0218c6989c665aa28cce9c634e9777cbb8bc8/zebra-state/src/service/check/anchors.rs) and [spent markers](https://github.com/ZcashFoundation/zebra/blob/42a0218c6989c665aa28cce9c634e9777cbb8bc8/zebra-state/src/service/check/nullifier.rs) separately | a recipient can attach a private payment proof from an earlier state if its two spend markers remain unused | the current bitcoin output still serializes settlement. a race can require another proof |
+| [compact ranges](https://github.com/transparency-dev/merkle/blob/main/compact/range.go) summarize complete subtrees | an [append-only commitment](research/programs/src/anchors.rs) keeps earlier roots usable without a fixed expiry window | building an old membership path needs the local index or a replay |
+| [shardtree](https://github.com/zcash/incrementalmerkletree/blob/9330551f49e416564e8f1e854bba13caac144bc9/shardtree/src/lib.rs) retains paths to selected leaves | [wallets](research/src/wallet/witness.rs) keep paths for their current notes and update them with public changes shared by every reader | a fresh restore still reads the history. a small path count says little about prover memory |
+| [RISC Zero composition](https://dev.risczero.com/api/zkvm/composition) verifies a receipt inside another proof | the recipient can bind an encrypted offer to the current bitcoin output. direct payment and withdrawal each avoid this extra proof | the verifier accepts a second recursion control ID, visible in the proof. the earlier program and successful journal must match exactly |
+
+these are design references. the program, encoding and bitcoin accounting here are specific to this experiment. the [examples](research/README.md#independent-payments) distinguish a pending offer, a confirmed note, a public withdrawal and a later personal spend. only the last two expose the actual bitcoin payout.
 
 ## what changed after the bitcoin upgrade review
 
@@ -163,5 +176,5 @@ the [continuing pool comparison](COMPARISON.md#payments-in-a-continuing-pool) se
 ## useful next measurements
 
 - independently derive the payout scripts, proof commitments and all fees from the [wire description](REPRODUCING.md#read-the-blocks-independently).
-- verify the [reproducible linux and apple silicon builds](research/README.md#reproduce-the-two-programs) in an independently managed environment. compare both raw files and wallet image IDs.
+- verify the [reproducible linux and apple silicon builds](research/README.md#reproduce-the-payment-programs) in an independently managed environment. compare both raw files and wallet image IDs.
 - measure the same payments, recovery data and exit assumptions before comparing costs. include who must remain online, what a coordinator sees and what the user can do if confirmation never comes.

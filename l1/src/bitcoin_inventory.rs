@@ -97,12 +97,34 @@ impl Wallet<'_> {
     }
     fn summary(&self) -> Value {
         let mut summary = json!({"id":self.id,"kind":"bip86","createdAt":self.created_at});
+        if let Some(purpose) = self.record.get("purpose") {
+            summary["purpose"] = purpose.clone();
+        }
         if let Some(name) = self.record.get("name") {
             summary["name"] = name.clone();
         }
         summary
     }
 }
+// A label can change and the SDK can create unrelated wallets. Only the
+// authenticated purpose on the wallet record identifies the savings wallet.
+fn savings_wallet(state: &Value) -> Result<Option<Wallet<'_>>> {
+    active(state)?;
+    let mut found = None;
+    for id in keys(state, "wallets")? {
+        let row = wallet(state, id)?;
+        if let Some(purpose) = row.record.get("purpose") {
+            check(
+                purpose == "savings" && found.is_none(),
+                "bitcoin/wallet",
+                "ambiguous bitcoin wallet purpose",
+            )?;
+            found = Some(row);
+        }
+    }
+    Ok(found)
+}
+
 pub(crate) fn wallet<'a>(state: &'a Value, key: &str) -> Result<Wallet<'a>> {
     let record = &state["wallets"][key];
     let invalid = || Failure::coded("bitcoin/wallet", "bitcoin wallet unavailable");
@@ -374,9 +396,22 @@ pub(crate) async fn open(h: &Host, w: &Wallet<'_>, net: &str) -> Value {
     h.call("openKeys", json!([w.entropy, net])).await
 }
 pub fn rule(name: &str, a: Value) -> Result<Value> {
-    let cmd = Rule::parse(name);
+    apply_rule(Rule::parse(name), a)
+}
+
+pub(crate) fn apply_rule(cmd: Rule, a: Value) -> Result<Value> {
     let net = text(&a["network"]);
     match cmd {
+        Rule::ShieldedInvoice => {
+            // Consume the supplied strings. Do not clone a large attachment
+            // before the reader gets a chance to reject it.
+            if !a.is_object() {
+                return Err(Failure::new("invalid invoice request"));
+            }
+            let request = serde_json::from_value(a)
+                .map_err(|_| Failure::new("invalid invoice request"))?;
+            Ok(json!(crate::bitcoin_invoice::review(&request)?))
+        }
         Rule::AddressSummary
         | Rule::CoreAmount
         | Rule::CoreAddressSummary
@@ -386,6 +421,7 @@ pub fn rule(name: &str, a: Value) -> Result<Value> {
         | Rule::ProviderIdentity
         | Rule::WireHeader
         | Rule::WireTransaction
+        | Rule::FundingOutputs
         | Rule::WirePackage
         | Rule::InputCoinbase
         | Rule::FeeTarget
@@ -475,8 +511,15 @@ pub async fn run(h: &Host, cmd: Command, a: Value) -> Result<Step> {
             let ids = keys(&s, "wallets")?;
             ids.map(|k| Ok(wallet(&s, k)?.summary())).collect()
         }
-        Command::CreateWallet | Command::RenameWallet => {
-            let create = cmd == Command::CreateWallet;
+        Command::CreateWallet | Command::RenameWallet | Command::SavingsWallet => {
+            let savings = cmd == Command::SavingsWallet;
+            if savings && a["create"] != true {
+                let state = h.read().await;
+                return Ok(Step::Done(
+                    savings_wallet(&state)?.map_or(Value::Null, |w| w.summary()),
+                ));
+            }
+            let create = cmd != Command::RenameWallet;
             let label = if create && a.get("name").is_none() {
                 String::new()
             } else {
@@ -491,7 +534,10 @@ pub async fn run(h: &Host, cmd: Command, a: Value) -> Result<Step> {
                     .into_iter()
                     .map(|n| (n.into(), json!(Issued::default())))
                     .collect();
-                let record = json!({"id":key,"entropy":entropy,"kind":"bip86","name":label,"createdAt":now,"chains":{},"issued":issued});
+                let mut record = json!({"id":key,"entropy":entropy,"kind":"bip86","name":label,"createdAt":now,"chains":{},"issued":issued});
+                if savings {
+                    record["purpose"] = json!("savings");
+                }
                 (key, record)
             } else {
                 (key.to_owned(), Value::Null)
@@ -501,6 +547,11 @@ pub async fn run(h: &Host, cmd: Command, a: Value) -> Result<Step> {
                 .update(None, move |mut next| {
                     active(&next)?;
                     if create {
+                        // Re-evaluate against every CAS candidate, including a
+                        // concurrent creation and a lost reply on another device.
+                        if savings && savings_wallet(&next)?.is_some() {
+                            return Ok(next);
+                        }
                         check(
                             next["wallets"].get(&id).is_none(),
                             "bitcoin/wallet",
@@ -515,9 +566,20 @@ pub async fn run(h: &Host, cmd: Command, a: Value) -> Result<Step> {
                 })
                 .await;
             active(&state)?;
-            Ok(wallet(&state, &key)?.summary())
+            if savings {
+                let current = savings_wallet(&state)?.ok_or_else(|| {
+                    Failure::coded("bitcoin/wallet", "savings wallet unavailable")
+                })?;
+                Ok(current.summary())
+            } else {
+                Ok(wallet(&state, &key)?.summary())
+            }
         }
-        Command::Address | Command::Utxos | Command::Inscriptions | Command::Balance => {
+        Command::Address
+        | Command::Utxos
+        | Command::Inscriptions
+        | Command::Balance
+        | Command::Inventory => {
             let net = network(&a["network"])?;
             let state = bind(h, key, net, cmd == Command::Address).await?;
             let w = wallet(&state, key)?;

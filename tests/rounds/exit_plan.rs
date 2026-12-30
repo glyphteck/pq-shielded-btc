@@ -6,7 +6,7 @@ use crate::{
     channel::{Policy, exit::Step, tests::Branches},
 };
 use glyphteck_regtest::{Engine, round};
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 fn recording(name: &str, groups: usize) -> Result<(Branches, Vec<Route>)> {
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -252,10 +252,47 @@ fn one_fee_per_shared_ancestor_and_one_deadline_per_root() -> Result<()> {
 fn selected_exits_follow_the_mempool_and_then_the_confirmed_branch() -> Result<()> {
     let (blocks, routes) = recording("equal", 2)?;
     let node = RegtestNode::import(Engine::Stock, &blocks.funding)?;
+    // At the same funded tip a bare outpoint needs history to distinguish
+    // missing from spent. Its signed path identifies the live inputs.
+    let tip = node.tip()?;
+    let first = &routes[0];
+    let scans = node.history_scans();
+    let posts = node.rpc_posts();
+    let start = Instant::now();
+    let state = OutputState::read(&node, &first.payout)?;
+    let history_time = start.elapsed();
+    let history_posts = node.rpc_posts() - posts;
+    let history_scans = node.history_scans() - scans;
+    assert_eq!(state, None);
+    assert_eq!(history_scans, 1);
+
+    let scans = node.history_scans();
     let saved = routes
         .iter()
         .map(|route| route.ticket(&node))
         .collect::<Result<Vec<_>>>()?;
+    assert_eq!(node.history_scans(), scans);
+    let (ticket, bytes) = &saved[0];
+    let posts = node.rpc_posts();
+    let start = Instant::now();
+    let exit = ticket.inspect(&node, bytes)?;
+    let route_time = start.elapsed();
+    let route_posts = node.rpc_posts() - posts;
+    let route_scans = node.history_scans() - scans;
+    assert_eq!(route_scans, 0);
+    assert_eq!(node.tip()?, tip);
+    assert_eq!(exit.payout, first.payout);
+    assert_eq!(exit.confirmed, None);
+    assert_eq!(exit.in_mempool, 0);
+    assert_eq!(exit.pending.len(), first.steps.len());
+    for ((tx, fee), step) in exit.pending.iter().zip(&first.steps) {
+        assert_eq!(tx, &step.tx);
+        assert_eq!(*fee, step.fee);
+    }
+    println!(
+        "bare payout {history_time:?} ({history_posts} posts, {history_scans} scans)   \
+         signed path {route_time:?} ({route_posts} posts, {route_scans} scans)"
+    );
     let selected = saved
         .iter()
         .map(|(ticket, bytes)| (*ticket, bytes.as_slice()))

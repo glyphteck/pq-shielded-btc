@@ -30,13 +30,21 @@ use std::{cell::RefCell, env, rc::Rc};
 
 const WORKER: &str = "__research-wallet";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Invoice {
     pub owner: Hash,
     public: Vec<u8>,
 }
 impl Invoice {
-    fn address(self) -> Result<Address> {
+    pub(crate) fn new(wallet: &Wallet) -> Self {
+        let address = wallet.address();
+        Self {
+            owner: address.owner,
+            public: public_key(&address.kem),
+        }
+    }
+
+    pub(crate) fn address(self) -> Result<Address> {
         Ok(Address {
             owner: self.owner,
             kem: parse_public_key(&self.public)?,
@@ -122,6 +130,7 @@ enum Command {
     Check(View, Expected),
     Authorize(Action),
     Release(Wtxid, Vec<u8>),
+    Independent(crate::independent::Task),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,7 +166,7 @@ pub(crate) struct Funding {
     pub coin: Coin,
 }
 
-fn collected(coin: &Coin) -> Hash {
+pub(crate) fn collected(coin: &Coin) -> Hash {
     hash(
         b"shielded/collected/v1\0",
         &(coin.point.txid.to_byte_array(), coin.point.vout),
@@ -239,6 +248,12 @@ impl Account {
     }
     pub fn invoice(&self) -> Result<Invoice> {
         self.ask(Command::Address)
+    }
+    pub(crate) fn independent<T: DeserializeOwned>(
+        &self,
+        task: crate::independent::Task,
+    ) -> Result<T> {
+        self.ask(Command::Independent(task))
     }
     pub fn payout(&self, id: Hash) -> Result<Key> {
         Ok(Key {
@@ -332,9 +347,12 @@ fn authorize(w: &Wallet, task: Action) -> Result<Transaction> {
         Action::Fund(id, coin, action) => fund(w, id, coin, action),
         Action::Spend(view, intent) => {
             let app = Programs::pinned()?.pool;
-            let tip = view.read::<Pool>(app.id())?;
+            let mut tip = view.read::<Pool>(app.id())?;
             let history: Vec<Delivery> = borsh::from_slice(&view.deliveries)?;
-            let notes = w.scan(&tip.state, &history)?;
+            drop(view);
+            let holder = crate::WalletWitness::restore(w, &tip.state, &history)?;
+            drop(history);
+            let notes = holder.inputs(w)?;
             let available = notes
                 .iter()
                 .try_fold(0u64, |sum, n| sum.checked_add(n.value))
@@ -369,6 +387,7 @@ fn authorize(w: &Wallet, task: Action) -> Result<Transaction> {
                 Intent::Close => (Vec::new(), Some(available)),
             };
             let action = w.spend(&tip.state, notes, to, withdraw, PROOF_FEE)?;
+            tip.state = holder.prepare(&tip.state.update_paths(&action.0))?;
             tip.construct(&app, action, None)
         }
         Action::Issue(view, [(a, x), (b, y)]) => {
@@ -394,18 +413,14 @@ pub fn dispatch() -> Result<bool> {
     {
         return Ok(false);
     }
-    let saved = Wallet::create(&Store::current_participant()?)?;
+    let store = Store::current_participant()?;
+    let saved = Wallet::create(&store)?;
     let mut outbox = Outbox::default();
     local::serve(|cmd| {
         let w = Wallet::recover(&saved)?;
         match cmd {
-            Command::Address => {
-                let addr = w.address();
-                encode(&Invoice {
-                    owner: addr.owner,
-                    public: public_key(&addr.kem),
-                })
-            }
+            Command::Independent(task) => task.execute(&store, &saved, w),
+            Command::Address => encode(&Invoice::new(&w)),
             Command::Root(id) => encode(&w.payout(id)?.root()),
             Command::Check(view, expected) => {
                 let tip = view.read::<Pool>(Images::pinned()?.pool)?;

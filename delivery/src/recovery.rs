@@ -116,6 +116,24 @@ impl Record {
         Ok(secret)
     }
 
+    /// Protect replaceable local wallet data. The caller must select a
+    /// current checkpoint independently. A cache can never replace the
+    /// portable backup, a committed result or the signing decision.
+    pub fn seal_cache(&self, checkpoint: &[u8], data: Zeroizing<Vec<u8>>) -> Result<Vec<u8>> {
+        super::seal_bytes(&self.key, &self.cache_context(checkpoint), data)
+    }
+
+    pub fn open_cache(&self, checkpoint: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        super::open(&self.key, &self.cache_context(checkpoint), data)
+            .context("wrong wallet or cache checkpoint")
+    }
+
+    fn cache_context(&self, checkpoint: &[u8]) -> Vec<u8> {
+        let mut context = aad(b"glyphteck/cache/v1", &self.id);
+        context.extend(checkpoint);
+        context
+    }
+
     fn read(&self) -> Result<Zeroizing<Vec<u8>>> {
         let raw = fs::read(self.live.join("decision"))?;
         super::open(&self.key, &aad(STATE, &self.id), &raw).context("decision authentication")
@@ -280,18 +298,26 @@ fn component(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn private_builder() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
 fn private_directory(path: &Path) -> Result<()> {
     if !path.try_exists()? {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(path)?;
+        private_builder().recursive(true).create(path)?;
         #[cfg(unix)]
         File::open(path.parent().context("directory parent")?)?.sync_all()?;
     }
+    require_private(path)
+}
+
+fn require_private(path: &Path) -> Result<()> {
     let metadata = path.symlink_metadata()?;
     ensure!(metadata.is_dir(), "expected a private directory");
     #[cfg(unix)]
@@ -305,10 +331,32 @@ fn private_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+const STATE_DIR: &str = ".local/state/glyphteck-shielded-bitcoin";
+
 fn base() -> Result<PathBuf> {
     Ok(std::env::home_dir()
         .context("home directory required for regtest creation")?
-        .join(".local/state/glyphteck-shielded-bitcoin"))
+        .join(STATE_DIR))
+}
+
+// Only the local role and its random locator identify this invoice. Moving
+// the intact directory must not change either the lookup or its binding.
+fn invoice_location(
+    profile: &str,
+    id: &[u8; 32],
+    directory: fn(&Path) -> Result<()>,
+) -> Result<(PathBuf, Vec<u8>)> {
+    component(profile)?;
+    let mut home = PathBuf::from(std::env::var_os("HOME").context("missing invoice home")?);
+    ensure!(home.is_absolute(), "expected an absolute invoice home");
+    require_private(&home)?;
+    for part in Path::new(STATE_DIR) {
+        home.push(part);
+        directory(&home)?;
+    }
+    let binding = crate::local::encode(&(profile, id))?;
+    let name = format!("{profile}-{:x}", Sha256::digest(&binding));
+    Ok((home.join(name), binding))
 }
 
 /// Disposable, single-host regtest storage. The device file is deliberately
@@ -437,6 +485,53 @@ impl Store {
             Ok(bytes)
         })?;
         control.reopen()?.remember(name, request, create)
+    }
+
+    /// Provision one local invoice. Never accept a caller-selected id or
+    /// reopen a previous directory here. Commit the seed binding last.
+    pub fn create_invoice(
+        profile: &str,
+        provision: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<[u8; 32]> {
+        let mut id = [0; 32];
+        OsRng.fill_bytes(&mut id);
+        let (root, binding) = invoice_location(profile, &id, private_directory)?;
+        private_builder().create(&root)?;
+        #[cfg(unix)]
+        File::open(root.parent().context("invoice directory")?)?.sync_all()?;
+        let guard = File::create_new(root.join("active"))?;
+        guard.try_lock()?;
+        #[cfg(unix)]
+        File::open(&root)?.sync_all()?;
+        let store = Self(root);
+        provision(&store)?;
+        store
+            .existing("seed")?
+            .reopen()?
+            .remember("invoice-session", &binding, || Ok(()))?;
+        Ok(id)
+    }
+
+    /// Reopen only a fully provisioned invoice. Even the lock must already
+    /// exist. A missing profile or a renamed session cannot allocate keys.
+    pub fn invoice<T>(
+        profile: &str,
+        id: &[u8; 32],
+        operation: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let (root, binding) = invoice_location(profile, id, require_private)?;
+        require_private(&root)?;
+        let lock = root.join("active");
+        ensure!(lock.symlink_metadata()?.is_file(), "missing invoice lock");
+        let guard = OpenOptions::new().read(true).write(true).open(lock)?;
+        guard.try_lock().context("invoice busy")?;
+        let store = Self(root);
+        store
+            .existing("seed")?
+            .reopen()?
+            .recall::<()>("invoice-session", &binding)?
+            .context("incomplete invoice")?;
+        operation(&store)
     }
 
     /// Hold one writer for this output for the entire run. After an interruption,

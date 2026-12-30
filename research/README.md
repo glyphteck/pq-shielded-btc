@@ -1,6 +1,6 @@
 # shielded payments on a bitcoin core research node
 
-the wallet uses hash-based signatures for personal bitcoin. a separate proof rule lets a shared balance move only when its payment program approves the actual bitcoin transaction. one node runs both the [pool](payments/src/pool.rs) and a [two-recipient payment](payments/src/split.rs). a new payment program can choose its own accounting without another node patch.
+the wallet uses hash-based signatures for personal bitcoin. a separate proof rule lets a shared balance move only when its payment program approves the actual bitcoin transaction. one node runs a [pool](payments/src/pool.rs), a [two-recipient payment](payments/src/split.rs) and a [rolling pool](#independent-payments). a new payment program can choose its own accounting without another node patch.
 
 **disconnected regtest only.** [stock bitcoin core](../README.md) remains the default. a stock node does not protect these experimental outputs. never fund them with real bitcoin.
 
@@ -82,16 +82,19 @@ python3 research/run.py create research/tests/rounds/receive.json ./my-payments.
 
 [the installer](tools.py) checks the pinned [RISC Zero compiler](https://github.com/risc0/rust/releases/tag/r0.1.97.0) and [local prover](https://github.com/risc0/risc0/releases/tag/v3.2.0) archives before extraction. the prover runs locally. creation needs an unused output filename, checks mempool admission before mining, restarts for recovery and replays on a new node before writing the fixture.
 
-### reproduce the two programs
+### reproduce the payment programs
 
-`images` checks both complete executable files and the original [wallet image IDs](programs/images.json). a mismatch stops the command. the node’s verification rule is unchanged. the program uses the research workspace lock, a stripped guest profile and remapped paths.
+`images` checks complete executable files and the [wallet image IDs](programs/images.json). a mismatch stops the command. the original pool and split identifiers remain pinned. the rolling guest also requires the [composition rule](PROTOCOL.md#verification-budget). the program uses the research workspace lock, a stripped guest profile and remapped paths.
 
 | guest | bytes | SHA-256 of the stripped ELF |
 | --- | ---: | --- |
 | pool | 117,676 | `f65e96ff14455de74d2ed32c3512efd9db7428b8dccbe18d61d07bf01949de30` |
 | split | 93,452 | `c9e1623dc90fbadec58e2da2a8dee241f638f247e0349aab26656e408cfce8f4` |
+| rolling | 139,008 | `1c79e8585b9ca2f2c8200b39d3540f088ca8e4169980f8436d95d29705bc4dc3` |
 
-the reference build used apple silicon. five builds through four path lengths produced identical files. a linux x86-64 build using only the native distribution gave two different images. the target libraries differed, and [Cargo includes the host name in build metadata](https://github.com/rust-lang/cargo/blob/c980f4866141969fab6254a680546a277789d6f0/src/cargo/core/compiler/build_runner/compilation_files.rs#L843-L845) for build scripts and procedural macros.
+the rolling reference build used linux x86-64. its [image id](programs/images.json) and file digest were measured separately from the original guests. an independent apple silicon build of this guest remains unverified.
+
+the original pool and split reference build used apple silicon. five builds through four path lengths produced identical files. a linux x86-64 build using only the native distribution gave two different images. the target libraries differed, and [Cargo includes the host name in build metadata](https://github.com/rust-lang/cargo/blob/c980f4866141969fab6254a680546a277789d6f0/src/cargo/core/compiler/build_runner/compilation_files.rs#L843-L845) for build scripts and procedural macros.
 
 the [linux build](tools.py) uses the same RV32 libraries as the reference build. it compiles a dedicated Cargo from the matching upstream source archive and normalizes that one metadata label for this guest build. the linux compiler, linker, tool architecture and prover stay native. no system tool is changed. a clean linux reproduction gave the same two files and passed both image checks. the first run needs host rust, the pinned archives, registry dependencies, disk space and time to compile Cargo. subsequent runs reuse that local tool. see [Cargo issue 13922](https://github.com/rust-lang/cargo/issues/13922).
 
@@ -99,7 +102,106 @@ on december 27, a linux x86-64 run of `images` took 623.31 seconds with the dedi
 
 rust 1.98.1 on macOS reports a future compatibility warning for `block 0.1.6`, a dependency of `metal`.
 
-### compare personal signatures
+## independent payments
+
+the [rolling pool](PROTOCOL.md#spending-from-an-earlier-root) separates ownership of a note from the time its owner comes online. one payment spends the current pool output and creates up to two private notes. credit a payment only after it confirms on the selected branch and the receiving wallet decrypts a matching note, verifies its amount and checks that its spend marker is unused. a valid public proof alone cannot tell the recipient that its keys can open the note.
+
+| when the sender can act | what the recipient needs |
+| --- | --- |
+| [direct](tests/rounds/independent-direct.json) means the sender proves and confirms the payment | the recipient can be offline. recover with a seed and validated public blocks. there is no private packet to keep |
+| [offer](tests/rounds/independent.json) means the sender prepares a proof and disconnects | the recipient needs the encrypted authorization, expected amount and its own prover to settle. the sender can still spend first. after confirmation the same seed and public blocks suffice |
+
+### check an existing payment
+
+start with the [public costs and disclosure](../COMPARISON.md#what-did-each-history-cost). the files contain regtest blocks only. each replay starts a disconnected research node, verifies the recorded chain and checks a two-block rollback and restoration. it builds the required binaries if needed. no replay needs a wallet, sender, fresh proof or connection to a bitcoin peer.
+
+```sh
+python3 research/run.py replay-independent research/fixtures/independent-direct.json
+python3 research/run.py replay-independent research/fixtures/independent-close.json
+python3 research/run.py replay-independent research/fixtures/independent-forward.json
+python3 research/run.py replay-independent research/fixtures/independent-sealed.json
+```
+
+to time just the verifier, run the first command below. the second separates a light observer from the node supplying its input. put [`glyphteck-proof-regtestd`](#run-the-optional-build) on the path for that command. neither measurement can establish that the intended recipient got the private instructions.
+
+```sh
+cargo run --release --locked --manifest-path research/Cargo.toml --example measure -- research/fixtures/independent-sealed.json
+cargo run --release --locked --manifest-path research/Cargo.toml --example independent-scan -- research/fixtures/independent-direct.json
+```
+
+### design a payment history
+
+each entry in `payments` supplies a deposit and either an `offer` for one recipient or a `direct` list of orders. give each receiving wallet a number starting at zero, with no gaps. reuse that number for later visits by the same wallet. a payment to one recipient leaves change. two recipients use both note slots, so the amounts must add up to the deposit less the transfer fee. plans can mix delivery methods. senders prepare their offers against the same confirmed root. direct transfers follow while the recipients are away. all senders exit before `wait_blocks` empty blocks and recipient settlement.
+
+list `withdrawals` in the order holders return. each entry names the `recipient` and an `amount`. choose `"all"` to exit or `{"sats": 500000}` for a fixed public payout. a holder can return repeatedly or stay away. the recording needs at least one withdrawal. each remaining balance must be able to pay for a future withdrawal and personal spend.
+
+if the holder already wants a public payout and a private payment at the same time, the [onward payment plan](tests/rounds/independent-forward.json) shows how to request both. `amount.with_payment.sats` goes to the holder's own public output. `amount.with_payment.payment` names one other recipient and their private amount. use an existing invoice number or the next unused number. the recipient can stay offline. the other private slot must hold positive, spendable change for the holder.
+
+**combine only by choice.** the recipient can identify the exact transaction that delivered their note and see the holder's public payout alongside it. [compare the saving and disclosure](../COMPARISON.md#when-can-one-proof-cover-two-instructions) before choosing. a plain withdrawal never sends an onward payment.
+
+the [direct plan](tests/rounds/independent-direct.json) pays two different amounts. one holder withdraws, another leaves with the same public amount, then the first returns and spends private change for a third equal withdrawal. the [closing plan](tests/rounds/independent-close.json) uses the same payment instructions but each owner withdraws the full available amount at the first visit. compare what the two histories reveal.
+
+preview the fees, private receipt count, published proof count, withdrawals and remaining balance before starting a node or generating any proofs.
+
+```sh
+python3 research/run.py quote-independent research/tests/rounds/independent-direct.json
+python3 research/run.py quote-independent research/tests/rounds/independent-close.json
+python3 research/run.py quote-independent research/tests/rounds/independent-forward.json
+python3 research/run.py quote-independent research/tests/rounds/independent.json
+```
+
+### generate fresh proofs
+
+creation can take hours. choose one plan and a new output path. run the matching commands from the repository root.
+
+```sh
+CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 python3 research/run.py independent research/tests/rounds/independent-direct.json ./direct.json
+python3 research/run.py replay-independent ./direct.json
+CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 python3 research/run.py independent research/tests/rounds/independent-close.json ./closed.json
+python3 research/run.py replay-independent ./closed.json
+CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=4 python3 research/run.py independent research/tests/rounds/independent-forward.json ./forward.json
+python3 research/run.py replay-independent ./forward.json
+CARGO_BUILD_JOBS=1 RAYON_NUM_THREADS=1 python3 research/run.py independent research/tests/rounds/independent.json ./independent.json
+python3 research/run.py replay-independent ./independent.json
+cargo run --release --locked --manifest-path research/Cargo.toml --example measure -- ./independent.json
+```
+
+**resuming an interrupted run.** if the output already exists, replay it. otherwise, wait for the first process to exit. keep the same plan, output path and [private test state](../BOUNDARIES.md#backup-requirements) and repeat the creation command. the [driver](../delivery/src/recovery.rs) keeps completed [owner transactions](src/independent/settlement.rs) for that run. it has to restart a proof interrupted in progress. after successful replay and file creation, the driver removes the disposable state. the public recording cannot restore those test keys.
+
+use the [focused checks](../CONTRIBUTING.md#rust-checks) for a proof-free first pass. replay and measurement use only the saved public blocks. the measurement reports individual proof sizes, verification timings and transaction weights, plus the public control ID that can distinguish a composed proof. it skips node validation.
+
+### recover after the sender leaves
+
+for offers, the recipient opens **one packet at a time**. it checks the payer’s proof, the live spend markers and the exact credit it expects before building a transaction. processing a packet needs neither a second packet nor a service to sign or submit the payment. the wallet imports the confirmed prefix, builds its own proof against the current coin and confirms it on an isolated node. the driver relays only that public transaction. the next receiver process starts from the new prefix. the first accepted payment must invalidate a duplicate while leaving the other payment valid.
+
+after confirmation the withdrawal, collection and change checks each import the original 32-byte research seed into a fresh encrypted record. the wallet rebuilds from validated public blocks. the local driver retains completed transaction files for retries after interruption. the recipient finds credited notes, combines them if needed and withdraws with one proof per merge or withdrawal. a further restart must discover the payout, reconstruct the key from the backup and sign a personal SHRINCS spend. a returning wallet checks that its earlier payouts were already spent and sweeps only the new one. each requested withdrawal needs a real proof. for private change left at the end, one more restart checks the balance and prepares a spend request without proving it. the driver compares the result with the private plan after public validation. replay disconnects the last withdrawal and spend, checks that earlier collections survived, then checks the restored branch, payout and balance.
+
+### follow the confirmed branch
+
+the recording contains one `blocks` list. the [wallet reader](src/independent/stream.rs) follows the actual pool output through empty blocks and other transactions after the opening. `independent::wallet_at` scans a prefix selected by height and block hash on a local research node. `witness` holds the remaining note paths and becomes `None` after the last holder closes the pool. historical `withdrawals` can include spent payouts. `Withdrawal::sweep` rechecks ownership and the unspent output on the active branch before signing.
+
+for a client that keeps only its own note paths, `visit` supplies the same public transactions, input coins and changed paths to everyone. `WalletScan::push` checks each signature, proof and transition locally. `finish` requires output zero of the last pool transaction on the selected branch, including a terminal payout. get it from an independently validated chain. a server that supplies both the updates and the only checkpoint could omit a later payment. the validator still stores the full current index. the local builder needs access to it for fresh update paths.
+
+a wallet can [save its progress](src/independent/stream/checkpoint.rs). call `WalletScan::checkpoint` with the device backup and the verified live output. store the encrypted bytes privately. `WalletScan::resume` takes those bytes, that backup and the same independently checked output. it restores the compact root history, unspent openings, their paths and past withdrawal records. feed it only the changes since that output. `finish` still requires an independently selected endpoint. a detached output needs a checkpoint from the surviving branch or a fresh scan. a closed pool has no state to advance.
+
+the cache leaks its length and belongs to the device that created it. keeping it is optional. a fresh import of the same seed can recover confirmed funds by scanning without it. the one-time bitcoin keys in the stock demo require their own use records.
+
+### what does the observer retain?
+
+with the [research daemon](#run-the-optional-build) on the path, measure an unrelated observer. a separate process checks public records without a node, block file or full validator index. the observer clears its state after the opening and resumes from an encrypted checkpoint before processing the rest. the report separates update bytes, transaction bytes, path bytes and elapsed wallet time. linux also reports that process’s peak resident memory. the parent checks rejection of incomplete history and an incorrect path. retained paths exclude keys, openings, backing coins, program state, blocks and prover memory.
+
+```sh
+cargo run --release --locked --manifest-path research/Cargo.toml --example independent-scan -- research/fixtures/independent-sealed.json
+python3 -IB examples/budget.py --round research/fixtures/independent-sealed.json
+```
+
+### what can still go wrong?
+
+**a sealed offer is still pending.** keep it and the agreed amount until both the exact credit and its confirmation have been checked. an unrelated update cannot expire the authorization. a conflicting spend or removal of its original root by a chain reorganization can prevent settlement. the confirmed note has no refund deadline. a race at the live output can still require a new proof. a third party given a decrypted certificate could submit that particular payment. the demonstration uses no such party. the local operator can observe both wallets, the plan and the timing.
+
+**privacy depends on the history.** public blocks contain deposits, withdrawals, fees, spent markers and encrypted deliveries. two different amounts can lead to the same public withdrawals with different change left inside the pool. the [host comparison](tests/rounds/independent.rs) checks the visible amounts and event lengths for two different allocations. it cannot establish anonymity. in the closing plan someone who knows both recipients cashed out can add each fee back to infer both payment amounts.
+
+## compare personal signatures
 
 the [comparison](src/p2mr/comparison.rs) spends two independent coins on the same research node. each has its own key. the first uses the pool wallet's 5,777-byte stateless signature. the second uses one 548-byte first-leaf signature. both transactions pay the same type of fresh personal output. the reader verifies the exact branch, signature, fee and unspent output.
 
@@ -223,7 +325,7 @@ the [fixture](fixtures/funded-regtest.json) contains 123 blocks and 18 non-coinb
 | --- | --- |
 | fixture SHA-256 | `77c9c7ac2b8948833755f98daa2b36713d5f5bf3a08f4a4678ff3563b70e14d5` |
 | tip at height 123 | `3eac7bdf8a17d280591b287ff4587edc3e2203f14f71beab0c3aee0c48fa376a` |
-| payment programs | [both image IDs](programs/images.json) |
+| payment programs | [pool and split image IDs](programs/images.json) |
 | node SHA-256 at creation | `18ac55297bb247c294f751023f5b8b6dea34693283cb62f1a1dac85efa6c2286` |
 | node SHA-256 at release replay | `422e415e428d3af9091e20762f6e480db43aaf838f2463ba557f3f221d3efa82` |
 

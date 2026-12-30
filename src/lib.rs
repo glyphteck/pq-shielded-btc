@@ -16,7 +16,7 @@
 //! The proof, wallet and signer modules are experimental. Use test coins only.
 
 // Protocol identifier shared by the stock wallet, envelope hashes and verifier IDs.
-const STOCK_DOMAIN: &[u8] = b"glyphteck/pq-shielded-btc/v2";
+use glyphteck_invoice::STOCK_DOMAIN;
 
 pub mod agg;
 pub mod availability;
@@ -27,6 +27,7 @@ mod chain;
 pub mod channel;
 mod clearing;
 mod exit;
+pub mod inbox;
 pub use exit::{PendingSettlement, recover_settlement};
 mod inclusion;
 pub mod index;

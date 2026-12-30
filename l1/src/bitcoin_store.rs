@@ -68,6 +68,18 @@ impl Reference {
         &self.id
     }
 
+    /// Supply these only to the selected encrypted object transport. Reads
+    /// need the read capability alone. Never log either value.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_key(&self) -> &str {
+        &self.read_key
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_key(&self) -> &str {
+        &self.write_key
+    }
+
     fn id_for(application: &str, key: &str) -> String {
         let mut h = Sha256::new();
         // Fixed object format. Changing this domain would orphan persisted records.

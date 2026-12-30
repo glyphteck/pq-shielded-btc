@@ -373,7 +373,7 @@ pub(crate) fn project(
         let eligible = o.eligible(held);
         let class = o.membership.asset_classification;
         let ordinary = eligible && class == Classification::InscriptionFree;
-        if cmd == Command::Balance {
+        if matches!(cmd, Command::Balance | Command::Inventory) {
             owned += sats;
             if coin.confirmed == true {
                 confirmed += sats;
@@ -388,7 +388,8 @@ pub(crate) fn project(
                 Classification::Unknown => unknown += sats,
                 _ => {}
             }
-        } else if cmd == Command::Inscriptions {
+        }
+        if cmd == Command::Inscriptions {
             if class == Classification::Unknown {
                 missing.push(point.clone());
             }
@@ -399,7 +400,7 @@ pub(crate) fn project(
                     reserved: held,
                 });
             }
-        } else if cmd == Command::Utxos {
+        } else if matches!(cmd, Command::Utxos | Command::Inventory) {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
             struct Utxo {
@@ -424,9 +425,14 @@ pub(crate) fn project(
                 unknown_outpoints: missing,
             }));
         }
-        Command::Balance => {
-            json!({"walletId":key,"network":net,"walletPK":pk,"ownedSats":owned.to_string(),"confirmedSats":confirmed.to_string(),
-            "availableSats":available.to_string(),"protectedSats":protected.to_string(),"unknownSats":unknown.to_string(),"pendingSats":pending.to_string()})
+        Command::Balance | Command::Inventory => {
+            let balance = json!({"walletId":key,"network":net,"walletPK":pk,"ownedSats":owned.to_string(),"confirmedSats":confirmed.to_string(),
+            "availableSats":available.to_string(),"protectedSats":protected.to_string(),"unknownSats":unknown.to_string(),"pendingSats":pending.to_string()});
+            if cmd == Command::Inventory {
+                json!({"balance":balance,"utxos":utxos})
+            } else {
+                balance
+            }
         }
         _ => return Err(Failure::new("unknown bitcoin inventory projection")),
     }))

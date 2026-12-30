@@ -60,6 +60,29 @@ fn main() -> anyhow::Result<()> {
             .context("invalid argument")
     };
     match args.as_slice() {
+        [cmd, role] if cmd == "invoice-regtest" => {
+            pq_shielded_btc::channel::serve_invoice(&arg(role)?)
+        }
+        [cmd, plan] if cmd == "quote-inbox" => {
+            let quote = pq_shielded_btc::inbox::quote(Path::new(plan))?;
+            println!("{}", serde_json::to_string_pretty(&quote)?);
+            Ok(())
+        }
+        [cmd, plan] if cmd == "quote-offline" => {
+            let quote = pq_shielded_btc::channel::quote_offline(Path::new(plan))?;
+            println!("{}", serde_json::to_string_pretty(&quote)?);
+            Ok(())
+        }
+        [cmd, plan, file] if cmd == "inbox" => {
+            pq_shielded_btc::inbox::create(Path::new(plan), Path::new(file))
+        }
+        [cmd, file] if cmd == "replay-inbox" => pq_shielded_btc::inbox::replay(Path::new(file)),
+        [cmd, plan, file] if cmd == "offline" => {
+            pq_shielded_btc::channel::create_offline(Path::new(plan), Path::new(file))
+        }
+        [cmd, file] if cmd == "replay-offline" => {
+            pq_shielded_btc::channel::replay_offline(Path::new(file))
+        }
         [net, cmd, plan, file] if net == "signet" && cmd == "invoices" => {
             signet::invoices(Path::new(plan), Path::new(file))
         }
@@ -217,7 +240,7 @@ fn main() -> anyhow::Result<()> {
         ),
         _ => {
             anyhow::bail!(
-                "expected signet, index, quote <plan-directory>, alternatives <plan-directory>, replay <blocks.json> or create <plan-directory> <blocks.json> <max-new-drafts>"
+                "expected signet, index, invoice-regtest <payer|payee>, quote <plan-directory>, alternatives <plan-directory>, quote-offline <plan.json>, offline <plan.json> <file>, replay-offline <file>, quote-inbox <plan.json>, inbox <plan.json> <file>, replay-inbox <file>, replay <blocks.json> or create <plan-directory> <blocks.json> <max-new-drafts>"
             )
         }
     }

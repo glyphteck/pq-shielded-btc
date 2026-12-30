@@ -1,0 +1,14 @@
+[package]
+name = "glyphteck-invoice"
+version = "0.1.0"
+edition = "2021"
+description = "Portable review of stock regtest invoice terms"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+bitcoin = { version = "0.32.8", features = ["serde"] }
+ml-kem = { version = "0.3.7", default-features = false }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"

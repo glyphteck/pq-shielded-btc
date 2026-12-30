@@ -2,6 +2,29 @@ use super::*;
 use glyphteck_delivery::recovery::Backup;
 use glyphteck_payments::Payment;
 
+impl Wallet {
+    // Keep the synthetic wallet's decryption key inside the wallet tests.
+    // Only the shared delivery codec is expected to understand this width.
+    pub(crate) fn assert_payment_slot(&self, slot: &Delivery, expected: Option<u64>) -> Result<()> {
+        assert!(self.incoming_view().open(slot).is_err());
+        let mut bytes = slot.memo.as_slice();
+        let memo = Memo::read(&mut bytes, glyphteck_delivery::NoteSize::Payment)?;
+        assert!(bytes.is_empty());
+        let opened = open_note(&self.decryption(), &slot.commitment, &memo);
+        assert_eq!(opened.as_ref().map(|n| n.value), expected);
+        if let Some(opening) = opened {
+            assert!(opening.content_type.is_empty() && opening.payload.is_empty());
+            let note = Note {
+                owner: self.owner(),
+                value: opening.value,
+                blind: opening.blinding,
+            };
+            assert_eq!(note.commitment(), slot.commitment);
+        }
+        Ok(())
+    }
+}
+
 #[test]
 fn a_returning_holder_can_merge_small_receipts_without_a_payout() -> Result<()> {
     let seed = Backup::new(&[5; 32])?;

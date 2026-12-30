@@ -11,7 +11,9 @@ the [build script](research/run.py) starts from [SHRINCSnet’s fork of bitcoin 
 
 the local patch adds 48 lines and removes three across nine core files. the [rust verifier](research/verifier/Cargo.toml) adds a substantial dependency. any deployment would need agreement on encoding, resource limits, verification semantics, policy and activation. **the witness version and budgets are local experimental choices. never send funds to them on bitcoin.**
 
-the conceptual minimum for shared state in this design is a transaction-bound authorization rule. a general proof program could also authorize single owners. using a dedicated signature for frequent personal spends keeps that operation smaller. the implemented combination makes no claim to be a minimal soft fork. one node handles both a pool and a [two-recipient claim program](research/payments/src/split.rs) without special bitcoin rules for either.
+the conceptual minimum for shared state in this design is a transaction-bound authorization rule. a general proof program could also authorize single owners. using a dedicated signature for frequent personal spends keeps that operation smaller. the implemented combination makes no claim to be a minimal soft fork. one node handles the original pool, a [two-recipient claim program](research/payments/src/split.rs) and the [rolling application](research/PROTOCOL.md#spending-from-an-earlier-root). the application commits to a compact history of accepted roots and checks spent markers in the current state. a single live UTXO still orders payments.
+
+**which node accepts the new proof?** the research verifier now admits the SDK's resolved composition control ID alongside the original join. both require the exact successful unconditional claim. this is a change to the experimental node’s verification rules, even though the C++ patch is unchanged. a research binary built with the earlier verifier cannot replay the new composed spends. the stock daemon is unaffected.
 
 ## how close without a fork?
 

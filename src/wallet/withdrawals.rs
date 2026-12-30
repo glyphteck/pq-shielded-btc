@@ -160,7 +160,12 @@ impl Wallet {
                 );
             }
         }
-        let inbox = self.read_notes(ledger, |nf| markers.contains(nf))?;
+        // Earlier payments can have consumed other receipts. Every owned
+        // note must be spent, but only the selected withdrawals belong here.
+        let inbox = self.read_notes(ledger, |nf| {
+            ensure!(ledger.is_spent(nf), "unexpected balance after settlement");
+            Ok(markers.contains(nf))
+        })?;
         ensure!(
             inbox.notes.len() == markers.len() && inbox.balance()? == total,
             "withdrawals do not match recovered notes"

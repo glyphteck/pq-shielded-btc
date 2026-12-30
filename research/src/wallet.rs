@@ -188,6 +188,13 @@ impl Wallet {
         cold_decap_key_from_seed(*self.delivery_seed())
     }
 
+    /// A grant for incoming notes must not also give the scanner an
+    /// unconfirmed authorization it could submit before the recipient.
+    pub(crate) fn authorization_key(&self, pool: Hash) -> ColdDecapKey {
+        let label = [b"pending-authorization/v1\0".as_slice(), &pool].concat();
+        cold_decap_key_from_seed(*self.derive(&label))
+    }
+
     pub fn address(&self) -> Address {
         Address {
             owner: self.owner(),
@@ -284,11 +291,10 @@ impl Wallet {
             ensure!(available > 0, "consolidation cannot consume the balance");
             available
         } else if recipients.is_empty() {
-            ensure!(
-                withdrawal.is_some() && available == 0,
-                "expected a full withdrawal"
-            );
-            0
+            ensure!(withdrawal.is_some_and(|sats| sats > 0), "empty withdrawal");
+            // A holder can take a chosen public amount and keep a new
+            // private note. A full withdrawal fills both slots with zero.
+            available
         } else {
             ensure!(
                 recipients.iter().all(|(a, _)| a.owner != self.owner())
@@ -388,3 +394,5 @@ impl Wallet {
 #[cfg(test)]
 #[path = "../tests/rounds/wallet.rs"]
 mod tests;
+
+pub(crate) mod witness;

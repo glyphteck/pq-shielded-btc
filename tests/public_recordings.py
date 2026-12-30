@@ -67,9 +67,66 @@ class PublicRecordings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs from funded output"):
             budget.input_value(root, coins)
 
+    def test_public_inbox_has_three_independently_collected_outputs(self):
+        data = budget.recording("fixtures/inbox.json")
+        self.assertEqual(list(data), ["blocks"])
+        report = budget.block_report(data["blocks"])
+        self.assertIsInstance(report, budget.InboxReport)
+        self.assertEqual(report.payments, (40_000,) * 3)
+        self.assertEqual((report.waiting, report.encrypted_bytes), (24, 4_167))
+        self.assertEqual((report.vbytes, report.fees), (8_619, 17_238))
+        self.assertEqual(report.collected, 113_538)
+        self.assertEqual(report.change + report.collected + report.fees, 5_000_000_000)
+        # All three payouts exist before any later spend. Their private
+        # grouping and invoice line count cannot be read from these blocks.
+        with self.assertRaises(ValueError):
+            budget.block_report(data["blocks"][:-1])
+
+    def test_sealed_channel_only_one_branch_can_collect(self):
+        data = budget.recording("fixtures/offline.json")
+        self.assertEqual(list(data), ["funding", "collected", "expired"])
+        prefix, paths, locks, windows = budget.alternatives(data)
+        self.assertEqual((len(prefix), locks, len(windows)), (1, 1, 1))
+        self.assertEqual(windows[0].first_refund - windows[0].funded, 12)
+        self.assertEqual(windows[0].first_refund, windows[0].refunded)
+        paid, spent = paths["collected"]
+        self.assertEqual(paid[1].vout[0].nValue, 40_000)
+        self.assertEqual(spent[1].vout[0].nValue, 37_846)
+        for branch, vbytes, sats in [("collected", 2_443, 4_888), ("expired", 1_261, 2_524)]:
+            rows = prefix + paths[branch]
+            self.assertEqual(sum(tx.get_vsize() for _, tx, _ in rows), vbytes)
+            self.assertEqual(sum(fee for _, _, fee in rows), sats)
+
+    def test_independent_receipts_and_owner_exits(self):
+        # Count public transitions. Forwarding a private payment during a
+        # withdrawal adds no separate update or receipt to the recording.
+        for name, deposits, exits, left, updates, vbytes, fees in [
+            ("direct", (3_136_000,), (500_000,) * 3, 1_092_000, 1, 246_711, 567_736),
+            ("close", (3_136_000,), (1_264_000, 1_464_000), 0, 1, 186_391, 428_630),
+            ("forward", (3_136_000,), (500_000, 264_000, 1_464_000, 228_000), 0, 1, 306_945, 706_842),
+            ("sealed", (3_000_000,) * 2, (1_864_000,), 3_728_000, 2, 243_645, 564_524),
+        ]:
+            with self.subTest(recording=name):
+                data = budget.recording(f"research/fixtures/independent-{name}.json")
+                self.assertEqual(list(data), ["blocks"])
+                report = budget.block_report(data["blocks"])
+                self.assertEqual(report.deposits, deposits)
+                self.assertEqual(report.withdrawals, exits)
+                self.assertEqual(report.backing_sats, left)
+                self.assertEqual(report.groups["internal pool update"]["transactions"], updates)
+                self.assertEqual(report.groups["personal spend"]["transactions"], len(exits))
+                all_costs = sum(report.groups.values(), Counter())
+                self.assertEqual(all_costs["proofs"], len(deposits) - 1 + updates + len(exits))
+                self.assertEqual(all_costs["receipt_bytes"], 223_046 * all_costs["proofs"])
+                self.assertEqual(all_costs["signatures"], len(deposits) + len(exits))
+                self.assertEqual(all_costs["transactions"], len(deposits) + updates + 2 * len(exits))
+                self.assertEqual(report.groups["personal spend"]["miner_sats"], 3_106 * len(exits))
+                self.assertEqual((all_costs["vbytes"], all_costs["miner_sats"]), (vbytes, fees))
+                self.assertEqual(sum(deposits), left + sum(exits) + 136_000 * (updates + len(exits)))
+
     def test_programs_and_personal_outputs_reconcile_without_a_prover(self):
         data = budget.recording("research/fixtures/funded-regtest.json")
-        report = budget.research_report(data["blocks"])
+        report = budget.block_report(data["blocks"])
         self.assertEqual(report.deposits, (4_136_000,) * 4)
         self.assertEqual(report.withdrawals, (1_000_000, 3_097_443))
         self.assertEqual(report.backing_sats, 11_630_557)
@@ -81,7 +138,7 @@ class PublicRecordings(unittest.TestCase):
         self.assertEqual(groups["pool withdrawal"]["transactions"], 2)
         self.assertEqual(groups["split redemption"]["transactions"], 2)
         comparison = budget.recording("research/fixtures/signatures.json")
-        personal = budget.research_report(comparison["blocks"])
+        personal = budget.block_report(comparison["blocks"])
         self.assertEqual((personal.deposits, personal.withdrawals, personal.backing_sats), ((), (), 0))
         self.assertEqual(personal.groups, {
             "personal spend": Counter(transactions=2, signatures=2, signature_bytes=6325,
@@ -98,7 +155,7 @@ class PublicRecordings(unittest.TestCase):
         ]:
             with self.subTest(recording=name):
                 blocks = budget.recording(f"research/fixtures/funded-{name}.json")["blocks"]
-                report = budget.research_report(blocks)
+                report = budget.block_report(blocks)
                 self.assertEqual(report.deposits, (deposit,))
                 self.assertEqual(report.withdrawals, (gross,))
                 self.assertEqual(report.backing_sats, left)

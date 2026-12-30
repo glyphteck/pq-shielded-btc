@@ -1,5 +1,5 @@
 use super::*;
-use crate::{chain::schedule, wallet::IncomingView};
+use crate::chain::schedule;
 use bitcoin::OutPoint;
 
 #[test]
@@ -9,6 +9,8 @@ fn an_empty_close_is_explicit_and_bound_to_the_accepted_history() -> Result<()> 
     let other = Wallet::new();
     let mut ledger = Ledger::open(OutPoint::null(), other.deposit(19_000)?, schedule()?)?;
     let empty = wallet.scan(&ledger)?;
+    assert!(wallet.redeemed(&ledger, &[])?.notes.is_empty());
+    assert!(other.redeemed(&ledger, &[]).is_err());
     assert!(Closing::load(&seed, &ledger).is_err());
     let closed = Closing {
         receipt: receipt(&empty, &[])?,
@@ -22,7 +24,7 @@ fn an_empty_close_is_explicit_and_bound_to_the_accepted_history() -> Result<()> 
     let mut frames = crate::joint::covered(&closed.proofs, 1)?;
     let frame = crate::joint::take_frame(&mut frames)?;
     assert_eq!(frame.len(), WALLET_PACKET);
-    assert!(crate::joint::unpack::<Option<Contribution>>(frame)?.is_none());
+    assert!(glyphteck_delivery::local::unpack::<Option<Contribution>>(frame)?.is_none());
     ledger.bind_payments(b"another window");
     assert!(Closing::load(&seed, &ledger).is_err());
     Ok(())
@@ -80,6 +82,78 @@ fn a_wallet_cannot_count_its_own_repeated_withdrawals_as_peers() -> Result<()> {
     let mut duplicate = all.clone();
     duplicate.push(all[0]);
     assert!(require_other_withdrawals(&duplicate, &own[1..], 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn pending_notes_drop_spent_receipts_and_restart_from_the_opening() -> Result<()> {
+    let wallet = Wallet::restore(Zeroizing::new([31; 32]));
+    let other = Wallet::restore(Zeroizing::new([32; 32]));
+    let original = wallet.encrypt_credit(50_000, [1; 32])?.note()?;
+    let change = wallet.encrypt_credit(15_000, [2; 32])?.note()?;
+    let unrelated = other.encrypt_credit(10_000, [3; 32])?.note()?;
+    let mut altered = change.clone();
+    altered.commitment[0] ^= 1;
+    let first = nullifier(&original.commitment, &wallet.sk());
+    let next = nullifier(&change.commitment, &wallet.sk());
+    let opening = [original, unrelated];
+    let mut notes = PendingNotes::new(&wallet);
+    assert_eq!(notes.advance(&opening, |_| false)?, 50_000);
+    assert_eq!(notes.advance(&[change, altered], |nf| *nf == first)?, 15_000);
+    assert_eq!(notes.advance(&[], |nf| *nf == first || *nf == next)?, 0);
+    let mut fresh = PendingNotes::new(&wallet);
+    assert_eq!(fresh.advance(&opening, |_| false)?, 50_000);
+    Ok(())
+}
+
+#[test]
+fn the_pending_limit_applies_to_the_whole_live_balance() -> Result<()> {
+    let wallet = Wallet::restore(Zeroizing::new([34; 32]));
+    let limits = WalletLimits {
+        max_pending_sats: 50_000,
+        max_age_blocks: 12,
+        min_other_withdrawals: 0,
+    };
+    let credit = wallet.encrypt_credit(50_000, [1; 32])?;
+    let mut ledger = Ledger::open(OutPoint::null(), credit, schedule()?)?;
+    let mut notes = PendingNotes::new(&wallet);
+    assert_eq!(notes.check(&ledger, 0, limits)?, 50_000);
+    let start = ledger.notes().len();
+    ledger.apply_at(1, &Envelope::Deposit(wallet.encrypt_credit(1, [2; 32])?))?;
+    let err = notes.check(&ledger, start, limits).unwrap_err();
+    assert_eq!(err.to_string(), "outside pending payment limits");
+    Ok(())
+}
+
+#[test]
+fn each_restored_window_checks_the_original_proof_before_advancing() -> Result<()> {
+    let (chain, funding, mut ledger, transcript) = recorded_funding()?;
+    let blocks = &chain.blocks[..chain.terms.ready() as usize];
+    let seed = Backup::new(&[33; 32])?;
+    let altered = Backup::new(&[33; 32])?;
+    funding.pin(&seed)?;
+    funding.pin(&altered)?;
+    bind(chain.terms, &mut ledger, &funding.rows)?;
+    let count = transcript.windows.len();
+    for (step, mut window) in transcript.windows.into_iter().enumerate() {
+        let checkpoint = Window::next(&ledger, step)?;
+        checkpoint.retain(&seed, window.encode()?)?;
+        window.apply(&mut ledger, chain.terms.settled())?;
+        if step + 1 == count {
+            // Preserve the complete payment bodies in an authenticated
+            // checkpoint, but withhold the recorded group's evidence.
+            let Envelope::AggBatch { proof, .. } = &mut window.groups[0] else {
+                bail!("expected a batched payment")
+            };
+            proof.clear();
+        }
+        checkpoint.retain(&altered, window.encode()?)?;
+    }
+    let recovered = recover_pending(&seed, blocks, count)?;
+    assert_eq!(recovered.windows, count);
+    assert_eq!(recovered.note_root, ledger.tree().root());
+    assert_eq!(recovered.pending_sats, 0);
+    assert!(recover_pending(&altered, blocks, count).is_err());
     Ok(())
 }
 

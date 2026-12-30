@@ -40,12 +40,20 @@ impl History {
     /// Partial histories are also used to restore wallets after a restart or
     /// reorganization. Only finish() can produce a complete public receipt.
     pub fn extend(self, node: &Node) -> Result<Self> {
-        self.scan(node, |_, _| Ok(()))
+        self.scan(node, None, |_, _| Ok(()))
     }
 
     /// Check the exact public bytes in the same pass that follows the coins.
     pub fn recording(node: &Node, blocks: &[String]) -> Result<Self> {
-        let history = Self::default().scan(node, |height, block| {
+        Self::observe(node, blocks, None)
+    }
+
+    pub(super) fn observe(
+        node: &Node,
+        blocks: &[String],
+        observer: Option<&mut super::Scan>,
+    ) -> Result<Self> {
+        let history = Self::default().scan(node, observer, |height, block| {
             ensure!(
                 blocks.get(height as usize - 1)
                     == Some(&bitcoin::consensus::encode::serialize_hex(block)),
@@ -69,6 +77,7 @@ impl History {
     fn scan(
         mut self,
         node: &Node,
+        mut observer: Option<&mut super::Scan>,
         mut check: impl FnMut(u32, &bitcoin::Block) -> Result<()>,
     ) -> Result<Self> {
         let selected = node.tip()?;
@@ -122,7 +131,7 @@ impl History {
                 "unexpected transactions at {h}"
             );
             if active {
-                self.apply(h, &block.txdata[1], &images)
+                self.apply(h, &block.txdata[1], &images, observer.as_deref_mut())
                     .with_context(|| format!("payment at {h}"))?;
             }
         }
@@ -168,7 +177,13 @@ impl History {
         Ok(())
     }
 
-    fn apply(&mut self, height: u32, tx: &Transaction, images: &Images) -> Result<()> {
+    fn apply(
+        &mut self,
+        height: u32,
+        tx: &Transaction,
+        images: &Images,
+        observer: Option<&mut super::Scan>,
+    ) -> Result<()> {
         let previous = tx
             .input
             .iter()
@@ -193,7 +208,7 @@ impl History {
         };
         let mut opening = false;
         let (cost, group) = if let Some(pool) = self.pool.as_mut().filter(|p| p.tip.coin == *last) {
-            let event = pool.apply(tx, funding.as_ref())?;
+            let event = pool.follow(tx, funding.as_ref(), observer)?;
             match event {
                 pool::Event::Deposit(d) => {
                     ensure!(funding.is_some(), "missing deposit coin");
@@ -233,6 +248,13 @@ impl History {
             opening = true;
             if self.pool.is_none() {
                 let ledger = Ledger::opening(images.pool, &source, tx)?;
+                if let Some(scan) = observer {
+                    scan.witness = Some(crate::WalletWitness::restore(
+                        &scan.wallet,
+                        &ledger.tip.state,
+                        &ledger.deliveries,
+                    )?);
+                }
                 self.deposit(tx, fee, ledger.tip.coin.sats())?;
                 self.pool = Some(ledger);
                 (owner_fee(tx), &mut self.deposits)

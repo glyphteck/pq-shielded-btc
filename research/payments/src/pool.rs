@@ -256,3 +256,7 @@ impl Payment for Pool {
         }
     }
 }
+
+// Wallet-side path maintenance. This is outside the pinned guest.
+#[cfg(not(target_os = "zkvm"))]
+mod paths;

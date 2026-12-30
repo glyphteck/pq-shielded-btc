@@ -7,6 +7,7 @@ use pq_shielded_btc::{
     single::SingleVerifier,
     wallet::Wallet,
 };
+use std::time::Instant;
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -26,9 +27,11 @@ fn main() -> Result<()> {
     rules.register_single(SingleVerifier::Sha256V2, 0, None)?;
     // A synthetic outpoint identifies this ledger. No bitcoin is deposited.
     let mut ledger = Ledger::open(OutPoint::null(), sender.deposit(deposit)?, rules)?;
-    let wire = sender
-        .pay(&ledger, &[(receiver.delivery(None), payment)])?
-        .encode()?;
+    let orders = [(receiver.delivery(None), payment)];
+    let started = Instant::now();
+    let transfer = sender.pay(&ledger, &orders)?;
+    let payment_time = started.elapsed();
+    let wire = transfer.encode()?;
 
     // A reader uses the public envelope without access to either wallet.
     let envelope = Envelope::decode(&wire)?;
@@ -47,5 +50,6 @@ fn main() -> Result<()> {
     ensure!(sender.scan(&ledger)?.balance()? == deposit - payment);
     println!("verified one transfer, recipient, change and duplicate rejection");
     println!("{} proof bytes, {} envelope bytes", proof.len(), wire.len());
+    println!("{:.3} ms in Wallet::pay", payment_time.as_secs_f64() * 1000.0);
     Ok(())
 }

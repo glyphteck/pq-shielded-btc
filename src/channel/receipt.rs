@@ -117,18 +117,7 @@ impl Receipt {
         let tx = self
             .collect(node, contract, source, policy, key)?
             .transaction;
-        let payout = Coin::at(&tx, 0)?;
-        exit::Route {
-            sources: vec![source.clone()],
-            refund_blocks: contract.refund_blocks,
-            policy,
-            steps: vec![exit::Step {
-                tx,
-                fee: contract.fee(false)?,
-            }],
-            payout,
-        }
-        .ticket(node)
+        exit::Route::single(contract, source, policy, tx)?.ticket(node)
     }
 }
 

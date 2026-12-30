@@ -1,0 +1,5 @@
+{
+  "payments_sats": [15000, 25000],
+  "capacity_sats": 60000,
+  "refund_blocks": 12
+}

@@ -1,13 +1,14 @@
 //! native segwit, one single-use PQSB lock per coin. only creation needs python.
 use anyhow::{Context, Result, ensure};
 use bitcoin::{
-    Amount, OutPoint, Script, ScriptBuf, Transaction, TxOut, WScriptHash,
+    Script, ScriptBuf, Transaction, TxOut,
     consensus::{deserialize, encode::serialize_hex},
     hashes::Hash as _,
     secp256k1::PublicKey,
     transaction::Version,
 };
 pub(crate) use glyphteck_delivery::recovery::Backup as KeyBackup;
+pub(crate) use glyphteck_invoice::{RATE, fee_share, pay};
 use glyphteck_regtest::{Coin, spending};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
@@ -18,19 +19,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-// Upper bound for the level-85 tag witness, excluding the transaction's marker and flag.
-const WITNESS_BYTES: usize = 3929;
 const LOCK_BYTES: usize = 2036;
 const TEMPLATE_SHA256: &str = "2594012feda038c8e3bef284095f4e3cf1a1a8951b1668a32036bb691548b478";
-pub(crate) const RATE: u64 = 2;
 pub(crate) type Destination = [u8; 32];
-
-pub(crate) fn pay(to: Destination, sats: u64) -> TxOut {
-    TxOut {
-        value: Amount::from_sat(sats),
-        script_pubkey: ScriptBuf::new_p2wsh(&WScriptHash::from_byte_array(to)),
-    }
-}
 
 pub(crate) fn destination(output: &TxOut) -> Result<Destination> {
     let script = &output.script_pubkey;
@@ -40,14 +31,6 @@ pub(crate) fn destination(output: &TxOut) -> Result<Destination> {
 
 pub(crate) fn fee(outputs: &[TxOut]) -> u64 {
     fee_share(1, outputs)
-}
-
-/// Divide the worst-case fee evenly. Each contributor pays the same integer sats.
-pub(crate) fn fee_share(count: usize, outputs: &[TxOut]) -> u64 {
-    let mut skeleton = spending(OutPoint::null(), outputs.to_vec());
-    skeleton.input.resize(count, Default::default());
-    let weight = 4 * skeleton.base_size() + 2 + WITNESS_BYTES * count;
-    (RATE * weight.div_ceil(4) as u64).div_ceil(count as u64)
 }
 
 pub(crate) fn verify_payment(coin: &Coin, tx: &Transaction, outputs: &[TxOut]) -> Result<u64> {
@@ -371,7 +354,7 @@ fn a_committed_key_can_only_reopen_a_cached_preparation() -> Result<()> {
         backup: KeyBackup::new(b"no signing key")?,
     };
     let coin = Coin {
-        point: OutPoint::null(),
+        point: bitcoin::OutPoint::null(),
         output: pay(key.address(), 50_000),
     };
     let mut draft = spending(coin.point, vec![pay([5; 32], 40_000)]);
