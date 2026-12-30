@@ -12,6 +12,8 @@ the wallet uses hash-based signatures for personal bitcoin. a separate proof rul
 
 the wallet separately checks the opening state and backing. each [wallet process](src/participant.rs) constructs its own transactions from payment instructions. it derives deposit change and the next collection key from its own seed. private notes use fixed-size [encrypted delivery](../delivery/src/lib.rs). recovery uses [a 32-byte seed](src/wallet.rs) and public history. the node learns the selected program when its coin is spent. the [wallet](programs/images.json) decides which programs to trust.
 
+[optional build](#run-the-optional-build) · [recorded pools](#replay-the-smaller-pools) · [node source](#source-and-patch) · [measurements](#recorded-round) · [limits](#limits) · [repository map](../AGENTS.md#choose-the-project)
+
 ## shrincsnet interoperability
 
 [SHRINCSnet](https://shrincsnet.com/) restarted on december 23, 2026. the [new chain](https://github.com/shrincsnet/web/pull/24) uses network magic `792cf696` and activates [Hashstone](https://github.com/bitcoin-hashstone/bitcoin/pull/7) at height one. P2MR removes the key path. tapscript leaf `0xc2` selects a signature scheme by key length. the [wallet](src/p2mr.rs) chooses a 48-byte SHRINCS key, a single leaf and stateless signing. the program witness for shared bitcoin remains local to this project.

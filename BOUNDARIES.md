@@ -1,5 +1,15 @@
 # what the experiment establishes
 
+the [ordinary wallet](#l1-wallet-and-escrow), [stock payment round](#bitcoin-ownership), [prefunded exits](#earlier-exits-on-unmodified-bitcoin) and [modified node](research/PROTOCOL.md) have different rules for who can spend. [who verifies what](#who-verifies-what) separates node consensus, relay policy and wallet checks.
+
+## l1 wallet and escrow
+
+the [ordinary wallet](l1/README.md) signs locally. the host supplies the wrapping key, durable versioned storage and a chain provider. preserve the application label, account namespace, network and encrypted records. [after an uncertain relay](l1/WALLET.md#send-and-recover), look up the same operation and reconcile the saved bytes against the current chain. a provider can omit data. ordinary bitcoin spends require inscription coverage, and the [node interoperability check](BITCOIN.md#check-interoperability) exercises the low-level signer separately.
+
+a [single-deposit agreement](l1/src/bitcoin_escrow/mod.rs) uses ordinary bitcoin scripts on REGTEST. the [account host](l1/js/README.md#escrow-host) authenticates participants and consent. wallet signatures authorize spending. the standalone [native host](l1/src/wallet/host.rs) lacks those account proofs. keep the encrypted agreement and original identity pins available after chat removal.
+
+a cooperative release or refund requires two wallet signatures, including when there is an arbiter. the payer can recover an unspent deposit after the agreed timeout. an earlier cooperative signature remains valid and the spends can compete. [check the confirmed spend](l1/src/bitcoin_escrow/observe.rs) again after a reorganization. an account proof, a signed funding reference or a relay response alone cannot establish settlement. the script cannot decide whether someone delivered a service.
+
 ## what an observer sees
 
 in a shielded transfer, the recipient gets an encrypted note they can spend again. the sender publishes commitments to new notes and unique markers for the notes being spent. wallets can check the proof without learning which old commitments the markers spend. a withdrawal creates a visible bitcoin output.

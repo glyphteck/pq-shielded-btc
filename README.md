@@ -6,7 +6,9 @@ bitcoin lets two people transact without asking permission. the public record ca
 
 we want people to be able to verify bitcoin for themselves, keep their payment history private and spend their savings years later. this project explores how far we can get with today's bitcoin rules and what a change to those rules could buy.
 
-[replay a payment](#replay-the-public-round) · [compare costs and exits](COMPARISON.md) · [explore the research](RESEARCH.md)
+[replay a payment](#replay-the-public-round) · [ordinary node and wallet](#ordinary-bitcoin) · [compare costs and exits](COMPARISON.md) · [explore the research](RESEARCH.md) · [code map](AGENTS.md)
+
+**use disposable keys and disconnected regtest for evaluation.** the ordinary wallet can sign real transactions. read the [security boundaries](BOUNDARIES.md) before choosing an example.
 
 ## what can stay private?
 
@@ -30,21 +32,23 @@ someone can save encrypted payments now and try to read them years from now. the
 
 ## replay the public round
 
-to see what someone can learn from public blocks, start with the [independent reader](examples/budget.py). it uses python 3.12 or later and bitcoin core’s bundled parser. it checks the recorded block links and witness commitments, counts payments and matches withdrawals to bitcoin outputs. it skips signature and proof verification.
+from the repository root, start with the [independent reader](examples/budget.py). it uses python 3.12 or later and bitcoin core’s bundled parser. it checks the recorded block links and witness commitments, counts payments and matches withdrawals to bitcoin outputs. it skips signature and proof verification.
 
 ```sh
-python3 -B examples/budget.py --round fixtures/regtest.json
+python3 -IB examples/budget.py --round fixtures/regtest.json
 ```
 
-to verify the recording, use disposable test data only. install [rust and cargo](https://rustup.rs/) and a C compiler. put the [included daemon](BITCOIN.md#build-the-node) or [upstream bitcoin core](https://bitcoincore.org/en/download/) on your path as `bitcoind`.
+look for **3 funders, 5 transfers and 4 exits**. the [recorded totals](RECEIPT.md#reproduce-the-receipt) include a separate cancellation. this step needs no daemon, rust build or wallet.
+
+for full replay, install [rust and cargo](https://rustup.rs/) and a C compiler. put the [included daemon](BITCOIN.md#build-the-node) or [upstream bitcoin core](https://bitcoincore.org/en/download/) on your path as `bitcoind`.
 
 ```sh
 cargo run --release --locked -- replay fixtures/regtest.json
 ```
 
-a temporary disconnected node imports the blocks. the reader verifies the existing proofs, bitcoin fees and payouts without wallet keys or new proof generation. check the [recorded totals](RECEIPT.md).
+a temporary disconnected node imports the blocks. the reader verifies the existing proofs, bitcoin fees and payouts without wallet keys or new proof generation. [the standalone reader](reader/README.md) also reconciles the results with the l1 parser.
 
-to see what fewer bytes buy, compare recorded publication strategies and ask for the cost of a full round before generating any proofs.
+with the same daemon on your path, compare recorded publication strategies. the second command only [quotes a plan](REPRODUCING.md#check-fees-before-proving) and works without a daemon.
 
 ```sh
 cargo run --release --locked --example compare
@@ -59,12 +63,12 @@ for a smaller first step, [check a public signet transaction offline](INDEX.md#r
 
 ## ordinary bitcoin
 
-the repository also contains a [full source fork of bitcoin core 32.1](BITCOIN.md) and a [bitcoin wallet sdk](l1/README.md) for rust and javascript. the normal node keeps bitcoin's consensus and relay rules. the wallet can discover payments through your node, sign locally, track confirmations and recover after a chain reorganization. the experimental shielded rules stay separate.
+the repository also contains a [full source fork of bitcoin core 32.1](BITCOIN.md) and a [bitcoin wallet sdk](l1/README.md) for rust and javascript. the normal node keeps bitcoin's consensus and relay rules. the wallet can discover payments through your node, sign locally, track confirmations and recover after a chain reorganization. the [single-deposit escrow](BOUNDARIES.md#l1-wallet-and-escrow) requires a participating account host and runs only on regtest. experimental shielded rules stay separate.
 
 [build the node](BITCOIN.md#build-the-node) · [try the wallet offline](l1/WALLET.md) · [check them together](BITCOIN.md#check-interoperability)
 
 ## build with us
 
-try a different payment history, check the receipt with your own bitcoin reader or help [reduce fees and improve recovery](DESIGN.md). [contributions](CONTRIBUTING.md) are welcome. please [report security concerns privately](SECURITY.md).
+try a different payment history, check the receipt with your own bitcoin reader or help [reduce fees and improve recovery](DESIGN.md). use the [code map](AGENTS.md#choose-the-project) to find the owner and [focused checks](CONTRIBUTING.md#local-checks) for each workspace. [contributions](CONTRIBUTING.md) are welcome. please [report security concerns privately](SECURITY.md).
 
 [Apache License 2.0](LICENSE) · [bitcoin core license](bitcoin/COPYING) · [notices](NOTICE) · [credits](CONTRIBUTING.md#credits)

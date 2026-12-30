@@ -12,6 +12,8 @@ first decide what the recipient should be able to do if the other parties disapp
 | let recipients publish their own payout path | [pre-signed splits](src/channel/fanout.rs) | everyone signs first. a flat close reveals all payouts. grouped and binary paths can defer other payouts |
 | keep private balances open and withdraw with a proof | [research pool](research/README.md) | requires new bitcoin rules and an up-to-date proof against the current pool coin |
 
+[stock measurements](#eight-transfers-on-stock-bitcoin) · [total cost](#price-a-whole-round) · [continuing pool](#payments-in-a-continuing-pool) · [independent exits](#independent-exit-experiments) · [reproduction](#check-the-measurements)
+
 ## eight transfers on stock bitcoin
 
 a virtual byte (vB) is a unit of block space. for these recordings, a miner charges two sats per vB. the service fee, if selected, is 5,000 sats **per publication parent**, independent of its size. the following rows use one parent, one initial note per payer and two encrypted outputs per payment. each payer already has a synthetic opening balance. the paid and direct variants publish identical payment data within a proof profile.
